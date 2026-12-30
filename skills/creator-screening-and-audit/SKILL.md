@@ -1,11 +1,11 @@
 ---
 name: creator-screening-and-audit
-description: Screen anonymized creator shortlists and review scripts or rough cuts using configurable example thresholds.
+description: Screen creator shortlists using organic reach, audience fit and budget, flag fragile decisions, replay historical reach estimates and review scripts or rough cuts.
 ---
 
 # Creator screening and rough-cut review
 
-> 用模拟数据演示如何排除加热帖、识别异常爆款，再结合镜头表现、受众匹配度和预算给出合作建议。审片时记录观众第一次看到问题、操作和结果的时间。
+> 先剔除加热帖，限制单条爆款对典型播放量的影响，再结合镜头表现、受众和预算筛选。删去一条记录就可能跨过关键门槛时，转人工复核。审片时记录观众第一次看到问题、操作和结果的时间。
 >
 > All prices, views and cutoffs below are synthetic examples. Use anonymous IDs. Override the defaults to match the brief. A recommendation requires human review and does not predict performance.
 
@@ -40,17 +40,38 @@ Count recent organic posts after excluding paid posts. The default minimum is **
 
 If the count falls short, return `REQUEST_MORE_ORGANIC_POSTS` and state how many are missing. Treat reach and CPM as provisional. Defer the decision matrix, including clip licensing, until enough posts are available. A historical hit does not add to the recent sample.
 
-#### Step 1: Boosted Exclusion & Viral-Skew Organic Baseline
-1. Exclude every post with `boosted_flag != 0` to isolate `organic_views`.
-2. Compute `organic_mean` and `organic_median` on `organic_views`, plus `viral_skew = organic_mean / organic_median`.
-3. If `viral_skew > 2.5` (`DEFAULT_VIRAL_SKEW_THRESHOLD = 2.5`), a single viral hit distorts the mean -> set `organic_baseline = organic_median`; otherwise set `organic_baseline = organic_mean`.
-4. Compute `organic_cpm = quote_usd / (organic_baseline / 1000)` against benchmark ceiling `MAX_ORGANIC_CPM_USD = $40.00`.
+#### Estimate repeatable reach
 
-#### Step 2: Exhaustive Decision Matrix (Evaluated Top-to-Bottom)
+1. Match every view count to one binary paid flag. Exclude paid posts before computing any organic statistic. Keep comparable platforms, formats and observation windows together.
+2. Sort the organic counts. Replace **one** maximum with the second-highest value for the mean only. Retain the original maximum for clip review. This one-sided winsorized mean limits one exceptional hit. It can underestimate rising accounts and cannot remove several spikes.
+3. The mean/median skew flag is diagnostic. Changing `--skew-threshold` affects this flag and the historical comparator. It no longer switches the live estimator. For four posts at 10,000 views and a fifth at either 85,000 or 85,001, the estimate stays at 10,000.
+4. Compare `quote_usd × 1000 / organic_baseline` to the configured CPM cap. Read `floor_margin_views` for distance from the minimum reach. Zero reach has no meaningful CPM.
+
+#### Check decision stability
+
+The report gives the lowest and highest baseline after removing any one organic observation. This measures sensitivity to this specific sample. It is not a forecast interval. The minimum sample check applies to the full history before this diagnostic. With sufficient data, `sensitivity_fee_range_usd` translates the range into fee ceilings at the configured CPM, rounded down to cents. For example, 11,250–12,750 views at $38 CPM gives $427.50–$484.50. Keep any unstable deal on hold even if the quote fits.
+
+If this range crosses the reach floor, or crosses the CPM cap for a strict-budget decision, return **`REVIEW_UNSTABLE`**. Request more comparable data. A premium candidate can negotiate above the cap and only receives a warning for CPM sensitivity. Use the final `decision` for actions. The JSON field `provisional_decision` explains the route before sensitivity checks.
+
+#### Replay history when ordered data are available
+
+Run from the repository root. Specify the true order of the paired columns. Skip replay if order is unknown. Use a fixed policy and comparable measurement windows.
+
+```sh
+python3 skills/creator-screening-and-audit/scripts/evaluate_creators.py \
+  skills/creator-screening-and-audit/examples/creator_shortlist.csv \
+  --backtest oldest-first --format json
+```
+
+For each creator, predict each next organic post using only earlier organic counts, starting after the minimum sample. Use `newest-first` for reversed data. The minimal backtest CSV needs only `creator_handle`, `recent_views_pipe` and `boosted_flags_pipe`. Rows without holdouts appear in `skipped`.
+
+Compare mean and median absolute errors in views, plus counts of wrong calls on each side of the floor. Each holdout receives equal weight. The original mean/median switch and the plain median are included for comparison. Do not infer conversion, revenue, licensing value or incremental lift from reach. Use a fresh period for evaluation after tuning thresholds.
+
+#### Provisional decision matrix with default thresholds
 
 | Priority Order | `organic_baseline` | `presence_score` (`0–10`) | `audience_fit` (`0–1` or `NA`) | Additional Condition | Exact Emitted Decision Tag | Operational Action |
 | :---: | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1a** | `< 12,000` | `>= 8.0` | Any | `max_organic_views >= 50,000` | `LICENSE_SINGLE_CLIP_ONLY` | Baseline fails `12,000` floor, so do **not** pay full custom post quote; license the proven `>= 50,000` organic hit clip for paid ad whitelisting. |
+| **1a** | `< 12,000` | `>= 8.0` | Any | `max_organic_views >= 50,000` | `LICENSE_SINGLE_CLIP_ONLY` | Baseline fails `12,000` floor, so do **not** pay full custom post quote; review the hit for brand fit, permissions and licensing cost separately. |
 | **1b** | `< 12,000` | Any | Any | `max_organic_views < 50,000` OR `presence_score < 8.0` | `PASS_BELOW_FLOOR` | Reject: fails hard `12,000` organic volume floor without a licensable high-presence hit clip. |
 | **2** | `>= 12,000` | `< 7.5` | Any (even `>= 0.70`) | — | `PASS_WEAK_PRESENCE` | Reject or require re-audition: the performance needs a second review. |
 | **3** | `>= 12,000` | `>= 7.5` | `NA` or `audience_verified = false` | — | `REQUEST_AUDIENCE_PROOF` | Hold contract signature until first-party backend audience demographics screenshot is verified. |
@@ -62,11 +83,9 @@ If the count falls short, return `REQUEST_MORE_ORGANIC_POSTS` and state how many
 | **7b** | `>= 12,000` | `7.5 <= score < 8.0` | `>= 0.70` (verified) | `organic_cpm > $40.00` | `PASS_OVER_CPM_BUDGET` | Reject/counter-offer: `< 8.0` presence does not qualify for Tier 1 premium fee flexibility. |
 | **7c** | `>= 12,000` | `7.5 <= score < 8.0` | `0.35 <= fit < 0.70` (verified) | — | `PASS_WEAK_PRESENCE` | Reject: broad audience (`< 0.70`) relies on paid amplification, which strictly requires `presence_score >= 8.0`. |
 
-### 3. Hard Guardrails
-- **NEVER trigger `PRIORITY_SIGN_NEGOTIABLE` when `audience_fit < 0.70`**: A creator with `audience_fit = 0.65` and `presence_score = 8.7` routes strictly to `SIGN_FOR_PAID_AMPLIFICATION` (if `organic_cpm <= $40.00`), never Tier 1. Run `--self-test` to verify the boundary cases.
-- **NEVER include boosted posts (`boosted_flag = 1`) in `organic_baseline` or `max_organic_views`**: Paid heating inflates historical views without predicting repeatable organic reach or organic clip hook strength.
-- **NEVER sign low-presence (`< 7.5`) creators just because vertical `audience_fit >= 0.70`**: Stiff teleprompter delivery burns paid-amplification spend.
-- **Separate Creator Re-Signing from Single-Clip Ad Licensing**: Post-campaign or pre-campaign, a single `>= 50,000` organic hit on an account with sufficient history and a `< 12,000` baseline warrants clip ad-rights licensing (`LICENSE_SINGLE_CLIP_ONLY`), not a full custom retainer.
+### 3. Apply the review
+
+Use the configured thresholds in the CLI report. For a short history, a sensitive decision or missing audience proof, say what evidence would change the verdict. A clip-only decision invites separate review of the actual creative and its rights. All recommendations require a human decision.
 
 ### 4. Output Schema
 ```markdown
@@ -90,6 +109,7 @@ If the count falls short, return `REQUEST_MORE_ORGANIC_POSTS` and state how many
 - Run CLI screening & built-in boundary self-tests:
   ```bash
   python3 skills/creator-screening-and-audit/scripts/evaluate_creators.py --self-test
+  python3 -m unittest discover -s skills/creator-screening-and-audit/tests
   python3 skills/creator-screening-and-audit/scripts/evaluate_creators.py \
     skills/creator-screening-and-audit/examples/creator_shortlist.csv
   ```

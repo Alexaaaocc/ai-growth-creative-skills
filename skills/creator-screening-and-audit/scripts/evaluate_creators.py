@@ -4,9 +4,8 @@
 Implements exact KOL selection & post-publish paid-amplification rules:
 1. Exclude boosted/paid-heated posts (boosted_flag != 0) first to isolate organic posts.
    Request more history before any decision when fewer than five remain by default.
-2. Compute Mean and Median across organic posts; guard against single-hit viral outliers:
-   if viral_skew = organic_mean / organic_median > 2.5, organic_baseline = organic_median,
-   else organic_baseline = organic_mean.
+2. Cap the highest organic post at the runner-up before averaging.
+   A leave-one-out range flags decisions that depend on one observation.
 3. Enforce Hard Organic Volume Floor (organic_baseline >= 12,000):
    - If organic_baseline < 12,000:
      - LICENSE_SINGLE_CLIP_ONLY when max_organic_views >= 50,000 AND presence_score >= 8.0
@@ -64,9 +63,35 @@ def parse_optional_float(raw: Optional[str]) -> Optional[float]:
     return float(cleaned)
 
 
-def parse_int_pipe(raw: str) -> List[int]:
-    parts = [p.strip() for p in raw.strip().split("|")]
-    return [int(p) for p in parts]
+def organic_history(row):
+    """Keep the supplied order. Filter paid observations before estimating or replaying."""
+    values = []
+    for key in ("recent_views_pipe", "boosted_flags_pipe"):
+        field = row.get(key)
+        if not field or not all(p.strip().isdecimal() for p in field.split("|")):
+            raise ValueError(f"Expected pipe-separated nonnegative integers in {key}")
+        values.append([int(p) for p in field.split("|")])
+    views, boosted = values
+    if len(views) != len(boosted) or any(b not in (0, 1) for b in boosted):
+        raise ValueError("Expected one binary boosted flag per post")
+    return views, [v for v, b in zip(views, boosted) if b == 0]
+
+
+def capped_mean(ordered):
+    """One-sided winsorization of one maximum. Input is sorted ascending."""
+    if len(ordered) < 2:
+        return float(sum(ordered))
+    return (sum(ordered[:-1]) + ordered[-2]) / len(ordered)
+
+
+def reach_stats(organic):
+    ordered = sorted(organic)
+    estimate = capped_mean(ordered)
+    # The estimator is monotone in each order statistic. Deleting either
+    # extreme gives the exact limits over every possible one-post deletion.
+    if len(ordered) < 2:
+        return estimate, None
+    return estimate, (capped_mean(ordered[:-1]), capped_mean(ordered[1:]))
 
 
 def evaluate_row(
@@ -83,6 +108,8 @@ def evaluate_row(
 ) -> Dict[str, object]:
     if min_organic_posts < 1:
         raise ValueError("min_organic_posts must be positive")
+    if not all(row.get(k) and row[k].strip() for k in ("creator_handle", "platform", "niche")):
+        raise ValueError("Missing creator_handle, platform or niche")
     handle = row["creator_handle"].strip()
     platform = row["platform"].strip()
     niche = row["niche"].strip()
@@ -105,20 +132,10 @@ def evaluate_row(
     )
     audience_verified = parse_bool(raw_verified)
 
-    views = parse_int_pipe(row["recent_views_pipe"])
-    boosted = parse_int_pipe(row["boosted_flags_pipe"])
-    if not views or len(views) != len(boosted):
-        raise ValueError(
-            f"Creator {handle}: recent_views_pipe ({len(views)}) and boosted_flags_pipe ({len(boosted)}) "
-            "must be non-empty and equal length."
-        )
-    if any(v < 0 for v in views):
-        raise ValueError(f"Creator {handle}: view counts must be non-negative.")
-
-    raw_all_mean = sum(views) / len(views)
-    boosted_count = sum(1 for b in boosted if b != 0)
-    organic_views = [v for v, b in zip(views, boosted) if b == 0]
-
+    views, organic_views = organic_history(row)
+    boosted_count = len(views) - len(organic_views)
+    raw_all_mean = statistics.mean(views)
+    organic_baseline, sensitivity = reach_stats(organic_views)
     if organic_views:
         organic_mean = sum(organic_views) / len(organic_views)
         organic_median = float(statistics.median(organic_views))
@@ -127,36 +144,49 @@ def evaluate_row(
         else:
             viral_skew = float("inf") if organic_mean > 0 else 0.0
         is_viral_outlier = viral_skew > skew_threshold
-        organic_baseline = organic_median if is_viral_outlier else organic_mean
         max_organic_views = max(organic_views)
     else:
         organic_mean = 0.0
         organic_median = 0.0
         viral_skew = 0.0
         is_viral_outlier = False
-        organic_baseline = 0.0
         max_organic_views = 0
 
     optional_hist_hit = parse_optional_float(row.get("historical_organic_hit_views"))
     if optional_hist_hit is not None:
+        if not math.isfinite(optional_hist_hit) or not optional_hist_hit.is_integer() or optional_hist_hit < 0:
+            raise ValueError("Expected a nonnegative integer historical hit")
         max_organic_views = max(max_organic_views, int(optional_hist_hit))
 
     raw_all_cpm = (quote_usd / (raw_all_mean / 1000.0)) if raw_all_mean > 0 else None
     organic_cpm = (quote_usd / (organic_baseline / 1000.0)) if organic_baseline > 0 else None
     weighted_ecpm = (
         (organic_cpm / audience_fit)
-        if (organic_cpm is not None and audience_fit is not None and audience_fit > 0)
+        if (organic_cpm is not None and audience_verified and audience_fit is not None and audience_fit > 0)
         else None
     )
     benchmark_fee_cap = (organic_baseline / 1000.0) * max_organic_cpm
 
     flags: List[str] = []
+    if organic_mean > organic_baseline:
+        flags.append("TOP_POST_CAPPED")
     if boosted_count > 0:
         flags.append(f"BOOSTED_EXCLUDED({boosted_count}/{len(views)})")
     if is_viral_outlier:
-        flags.append(f"VIRAL_SKEW_MEDIAN_USED({viral_skew:.2f}x>{skew_threshold:.1f}x)")
+        flags.append(f"VIRAL_SKEW({viral_skew:.2f}x>{skew_threshold:.1f}x)")
     if audience_fit is None or not audience_verified:
         flags.append("UNVERIFIED_AUDIENCE_PROOF")
+
+    floor_sensitive = budget_sensitive = False
+    if sensitivity:
+        low, high = sensitivity
+        floor_sensitive = low < min_organic_baseline <= high
+        required_views = 1000 * quote_usd / max_organic_cpm
+        budget_sensitive = low < required_views <= high
+        if floor_sensitive:
+            flags.append("REACH_FLOOR_SENSITIVE")
+        if budget_sensitive:
+            flags.append("CPM_CAP_SENSITIVE")
 
     # A historical hit can inform licensing but cannot substitute for recent posts.
     if len(organic_views) < min_organic_posts:
@@ -173,7 +203,7 @@ def evaluate_row(
             rationale = (
                 f"Organic baseline ({organic_baseline:,.0f}) is below {min_organic_baseline:,} floor "
                 f"(skew {viral_skew:.2f}x), but proven {max_organic_views:,}-view organic hit with "
-                f"presence {presence_score:.1f}/10 qualifies for single-clip paid ad licensing."
+                f"presence {presence_score:.1f}/10 merits review for single-clip licensing. Confirm fit, cost and rights."
             )
         else:
             decision = "PASS_BELOW_FLOOR"
@@ -232,7 +262,7 @@ def evaluate_row(
             rationale = (
                 f"Broad-audience Tier 2 candidate (audience_fit {audience_fit:.2f} < {vertical_fit_min:.2f}) "
                 f"priced at ${organic_cpm:.2f} organic CPM (> ${max_organic_cpm:.2f} ceiling); "
-                f"pass unless fee drops to <= ${benchmark_fee_cap:,.0f} to preserve paid-amplification budget."
+                f"pass unless fee drops to <= ${math.floor(benchmark_fee_cap*100)/100:,.2f} to preserve paid-amplification budget."
             )
     else:
         # 7.5 <= presence_score < 8.0 and verified audience_fit >= 0.35
@@ -250,7 +280,7 @@ def evaluate_row(
                 rationale = (
                     f"Presence ({presence_score:.1f}/10 < {strong_presence_min:.1f}) does not qualify for "
                     f"Tier 1 fee flexibility, and ${organic_cpm:.2f} CPM exceeds ${max_organic_cpm:.2f} cap "
-                    f"(max ${benchmark_fee_cap:,.0f})."
+                    f"(max ${math.floor(benchmark_fee_cap*100)/100:,.2f})."
                 )
         else:
             decision = "PASS_WEAK_PRESENCE"
@@ -260,8 +290,36 @@ def evaluate_row(
                 f"(observed {presence_score:.1f}/10)."
             )
 
+    # Review only decisions actually affected by these cutoffs. Premium
+    # candidates can negotiate above the CPM cap, so the flag alone is enough.
+    provisional = decision
+    depends_on_cap = decision in {
+        "TRIAL_SIGN_STRICT_CAP", "SIGN_FOR_PAID_AMPLIFICATION", "PASS_OVER_CPM_BUDGET"
+    }
+    # Round down to cents so a displayed strict cap cannot exceed the budget.
+    fee_range = None
+    if sensitivity and len(organic_views) >= min_organic_posts:
+        fee_range = [math.floor(v * max_organic_cpm / 10) / 100 for v in sensitivity]
+
+    if len(organic_views) >= min_organic_posts and (
+        floor_sensitive or (depends_on_cap and budget_sensitive)
+    ):
+        decision = "REVIEW_UNSTABLE"
+        boundary = "reach floor" if floor_sensitive else "CPM cap"
+        rationale = (
+            f"Removing one post can cross the {boundary}. Baseline range "
+            f"{low:,.1f} to {high:,.1f}. Request comparable organic posts before acting."
+        )
+
+    if fee_range and decision == "REVIEW_UNSTABLE":
+        rationale += (
+            f" At the configured CPM, the fee ceiling ranges from "
+            f"${fee_range[0]:,.2f} to ${fee_range[1]:,.2f} across these scenarios."
+        )
+
     return {
         "creator_handle": handle,
+        "sensitivity_fee_range_usd": fee_range,
         "platform": platform,
         "niche": niche,
         "quote_usd": round(quote_usd, 2),
@@ -275,6 +333,10 @@ def evaluate_row(
         "organic_mean_views": round(organic_mean, 1),
         "organic_median_views": round(organic_median, 1),
         "viral_skew_ratio": round(viral_skew, 2) if viral_skew != float("inf") else 999.99,
+        "baseline_method": "cap_one_maximum",
+        "leave_one_out_views": [round(x, 2) for x in sensitivity] if sensitivity else None,
+        "floor_margin_views": round(organic_baseline - min_organic_baseline, 2),
+        "provisional_decision": provisional,
         "organic_baseline_views": round(organic_baseline, 1),
         "max_organic_views": max_organic_views,
         "raw_all_cpm_usd": round(raw_all_cpm, 2) if raw_all_cpm is not None else None,
@@ -300,7 +362,7 @@ def format_markdown(
             f"- **Screening settings**: "
             f"`Organic posts >= {int(policy['min_organic_posts'])}` | "
             f"`Organic Floor >= {int(policy['min_organic_baseline']):,}` | "
-            f"`Viral Skew > {skew_t:.1f}x -> Median` | "
+            f"`Cap top post at second highest` | `Skew flag > {skew_t:.1f}x` | "
             f"`Strong Presence >= {float(policy['strong_presence_min']):.1f}` (`Min >= {float(policy['acceptable_presence_min']):.1f}`) | "
             f"`Tier 1 Fit >= {float(policy['vertical_fit_min']):.2f}` | "
             f"`Tier 2 Paid-Amp Fit [{float(policy['paid_amp_fit_min']):.2f}, {float(policy['vertical_fit_min']):.2f})` | "
@@ -308,10 +370,12 @@ def format_markdown(
             f"`Benchmark Organic CPM <= ${float(policy['max_organic_cpm']):.2f}`"
         ),
         "",
-        "| Creator (Platform) | Quote | Boosted | Org Mean / Median | Skew | Organic Baseline | Presence | Fit | Raw -> Org CPM | Decision Tag |",
-        "| :--- | ---: | :---: | :--- | ---: | ---: | ---: | :---: | :--- | :--- |",
+        "| Creator (Platform) | Quote | Boosted | Org Mean / Median | Skew | Baseline | Leave-one-out range | Presence | Fit | Raw -> Org CPM | Decision Tag |",
+        "| :--- | ---: | :---: | :--- | ---: | ---: | ---: | ---: | :---: | :--- | :--- |",
     ]
     for r in results:
+        limits = r["leave_one_out_views"]
+        spread = f"{limits[0]:,.1f}–{limits[1]:,.1f}" if limits else "NA"
         fit_str = f"{r['audience_fit']:.2f}" if r["audience_fit"] is not None else "NA"
         if not r["audience_verified"] and fit_str != "NA":
             fit_str = f"{fit_str}?"
@@ -329,6 +393,7 @@ def format_markdown(
                     f"{r['organic_mean_views']:,.0f} / {r['organic_median_views']:,.0f}",
                     skew_str,
                     f"**{r['organic_baseline_views']:,.0f}**",
+                    spread,
                     f"{r['presence_score']:.1f}/10",
                     fit_str,
                     f"{raw_cpm} -> **{org_cpm}**",
@@ -381,10 +446,13 @@ def run_self_tests() -> int:
         # 4. Hard 12,000 organic baseline boundary (11,999 vs 12,000)
         ("organic_baseline=11999 without 50k hit -> PASS_BELOW_FLOOR", make_row(views="11999|11999|11999|11999|11999", quote="300"), "PASS_BELOW_FLOOR"),
         ("organic_baseline=12000 with fit=0.70 & presence=8.0 -> PRIORITY_SIGN_NEGOTIABLE", make_row(views="12000|12000|12000|12000|12000", quote="300", presence="8.0", fit="0.70"), "PRIORITY_SIGN_NEGOTIABLE"),
-        # 2.5 exactly stays on the mean. The original 7k cohort is also below the skew threshold.
-        ("skew=2.5 -> keep mean", make_row(views="6000|6000|6000|6000|51000"), "PRIORITY_SIGN_NEGOTIABLE"),
-        ("skew=2.23 -> keep mean", make_row(views="7000|7000|7000|7000|50000", fit="0.60"), "SIGN_FOR_PAID_AMPLIFICATION"),
-        # 5. Viral skew > 2.5 uses Median; <12k median with >=50k organic hit & >=8.0 presence -> LICENSE_SINGLE_CLIP_ONLY
+        # Large clips remain eligible for separate licensing. Skew is diagnostic.
+        ("one viral post", make_row(views="6000|6000|6000|6000|51000"), "LICENSE_SINGLE_CLIP_ONLY"),
+        ("single high post below skew cutoff", make_row(views="7000|7000|7000|7000|50000", fit="0.60"), "LICENSE_SINGLE_CLIP_ONLY"),
+        ("former cutoff", make_row(views="10000|10000|10000|10000|85000"), "LICENSE_SINGLE_CLIP_ONLY"),
+        ("one view higher", make_row(views="10000|10000|10000|10000|85001"), "LICENSE_SINGLE_CLIP_ONLY"),
+        ("uncertain floor", make_row(views="9000|10000|13000|14000|15000"), "REVIEW_UNSTABLE"),
+        ("uncertain CPM", make_row(views="18000|19000|20000|21000|22000", fit="0.55", quote="800"), "REVIEW_UNSTABLE"),
         ("skew>2.5, median<12k, max_organic=50000, presence=8.0 -> LICENSE_SINGLE_CLIP_ONLY", make_row(views="5000|5000|5000|5000|50000", presence="8.0", fit="0.60"), "LICENSE_SINGLE_CLIP_ONLY"),
         ("skew>2.5, median<12k, max_organic=49999, presence=8.5 -> PASS_BELOW_FLOOR", make_row(views="5000|5000|5000|5000|49999", presence="8.5", fit="0.80"), "PASS_BELOW_FLOOR"),
         ("skew>2.5, median<12k, max_organic=90000, presence=7.9 -> PASS_BELOW_FLOOR", make_row(views="7000|7000|7000|7000|90000", presence="7.9", fit="0.80"), "PASS_BELOW_FLOOR"),
@@ -420,6 +488,63 @@ def run_self_tests() -> int:
     return 0
 
 
+def backtest(rows, order, minimum, skew_threshold, floor):
+    """Rolling one-step forecasts. Paid posts are never training data or targets."""
+    forecasts = []
+    skipped = []
+    for row in rows:
+        handle = (row.get("creator_handle") or "").strip()
+        if not handle:
+            raise ValueError("Missing creator_handle")
+        _, organic = organic_history(row)
+        if order == "newest-first":
+            organic.reverse()
+        if len(organic) <= minimum:
+            skipped.append(handle)
+            continue
+        for stop in range(minimum, len(organic)):
+            train = sorted(organic[:stop])
+            mean = statistics.mean(train)
+            median = statistics.median(train)
+            forecasts.append({
+                "creator_handle": handle, "prior_organic_posts": stop,
+                "actual": organic[stop], "capped": capped_mean(train),
+                "legacy": median if mean > skew_threshold * median else mean,
+                "median": median,
+            })
+    if not forecasts:
+        raise ValueError(f"No holdouts. Supply at least {minimum + 1} organic posts for one creator.")
+    metrics = {}
+    for method in ("capped", "legacy", "median"):
+        errors = [abs(f[method] - f["actual"]) for f in forecasts]
+        metrics[method] = {
+            "mae": round(statistics.mean(errors), 2),
+            "median_absolute_error": round(statistics.median(errors), 2),
+            "false_above_floor": sum(f[method] >= floor > f["actual"] for f in forecasts),
+            "false_below_floor": sum(f[method] < floor <= f["actual"] for f in forecasts),
+        }
+    return {"order": order, "min_history": minimum, "floor": floor,
+            "skew_threshold": skew_threshold, "holdouts": len(forecasts),
+            "skipped": skipped, "metrics": metrics, "forecasts": forecasts}
+
+
+def backtest_markdown(report):
+    lines = [
+        "# Next-post reach backtest",
+        f"{report['holdouts']} organic holdouts · {report['order']} · "
+        f"{report['min_history']} prior posts minimum · reach floor {report['floor']:,}",
+        "",
+        "| Estimate | MAE (views) | Median absolute error | False above floor | False below floor |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for name, m in report["metrics"].items():
+        lines.append(f"| {name} | {m['mae']:,.2f} | {m['median_absolute_error']:,.2f} | "
+                     f"{m['false_above_floor']} | {m['false_below_floor']} |")
+    lines.extend(["", f"Skipped for insufficient history: {len(report['skipped'])}.",
+                  "Each eligible post has equal weight. This measures organic reach only."])
+    return "\n".join(lines)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Deterministic KOL/Creator Shortlist & Paid-Amplification Screening CLI."
@@ -435,7 +560,7 @@ def main() -> int:
         "--skew-threshold",
         type=float,
         default=DEFAULT_VIRAL_SKEW_THRESHOLD,
-        help=f"Organic Mean/Median skew ratio triggering median fallback (default: {DEFAULT_VIRAL_SKEW_THRESHOLD}).",
+        help=f"Diagnostic mean/median flag and historical comparator cutoff (default: {DEFAULT_VIRAL_SKEW_THRESHOLD}).",
     )
     ap.add_argument(
         "--min-licensable-clip-views",
@@ -488,6 +613,8 @@ def main() -> int:
         "--min-organic-posts", type=int, default=DEFAULT_MIN_ORGANIC_POSTS,
         help="Minimum recent unboosted posts before a decision (default: %(default)s).",
     )
+    ap.add_argument("--backtest", choices=("oldest-first", "newest-first"),
+                    help="Replay organic views in time order, predicting each next post")
     args = ap.parse_args()
 
     if args.self_test:
@@ -519,10 +646,16 @@ def main() -> int:
     ):
         ap.error("Invalid threshold or inconsistent policy bounds")
     results: List[Dict[str, object]] = []
-    with args.csv_path.open("r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            results.append(evaluate_row(row, **policy))
+    with args.csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    if args.backtest:
+        report = backtest(rows, args.backtest, args.min_organic_posts,
+                          args.skew_threshold, args.min_organic_baseline)
+        print(json.dumps(report, indent=2, ensure_ascii=False) if args.format == "json"
+              else backtest_markdown(report))
+        return 0
+    for row in rows:
+        results.append(evaluate_row(row, **policy))
 
     if not results:
         ap.error("No creator rows")

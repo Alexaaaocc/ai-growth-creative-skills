@@ -23,6 +23,24 @@ python3 skills/creator-screening-and-audit/scripts/evaluate_creators.py \
   skills/creator-screening-and-audit/examples/creator_shortlist.csv
 ```
 
+### How much does one hit change the decision?
+
+The estimate caps one exceptional post at the second-highest organic count. The full hit still appears in clip review. The report shows how far the estimate moves when any one post is removed. A decision that crosses a relevant reach or strict budget cutoff goes to human review.
+
+| Four posts with 10,000 views each, plus… | Previous estimate | Current estimate | Current action |
+| --- | ---: | ---: | --- |
+| One post at 85,000 | 25,000 | 10,000 | Review the clip separately |
+| One post at 85,001 | 10,000 | 10,000 | Review the clip separately |
+
+This example assumes strong on-camera delivery and the default sample rules. To replay historical reach, use one anonymized row per creator with matching view counts and paid flags in time order.
+
+```sh
+python3 skills/creator-screening-and-audit/scripts/evaluate_creators.py \
+  skills/creator-screening-and-audit/examples/creator_shortlist.csv --backtest oldest-first
+```
+
+Treating the fictional sample as oldest first produces 35 next-post forecasts. Mean absolute error is 1,471.13 views for the capped mean, 1,468.33 for the previous rule and 1,472.86 for the median. The cap prevents the example reversal. Predictive performance needs evaluation on actual campaigns. See [how to interpret the report](skills/creator-screening-and-audit/SKILL.md#replay-history-when-ordered-data-are-available).
+
 ## 02　Will the copy fit on a phone?
 
 [Read the layout rules](skills/social-carousel-layout/SKILL.md) · [Inspect the ten sample slides](skills/social-carousel-layout/examples/product_launch_carousel.json)
@@ -38,6 +56,7 @@ python3 skills/social-carousel-layout/scripts/lint_carousel_spec.py \
 
 ```sh
 python3 skills/creator-screening-and-audit/scripts/evaluate_creators.py --self-test
+python3 -m unittest discover -s skills/creator-screening-and-audit/tests
 python3 skills/social-carousel-layout/scripts/lint_carousel_spec.py --self-test
 ```
 
