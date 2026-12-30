@@ -3,6 +3,7 @@
 
 Implements exact KOL selection & post-publish paid-amplification rules:
 1. Exclude boosted/paid-heated posts (boosted_flag != 0) first to isolate organic posts.
+   Request more history before any decision when fewer than five remain by default.
 2. Compute Mean and Median across organic posts; guard against single-hit viral outliers:
    if viral_skew = organic_mean / organic_median > 2.5, organic_baseline = organic_median,
    else organic_baseline = organic_mean.
@@ -38,6 +39,7 @@ from typing import Dict, List, Optional
 
 # Canonical Policy Constants (100% synced with SKILL.md)
 DEFAULT_MIN_ORGANIC_BASELINE = 12000
+DEFAULT_MIN_ORGANIC_POSTS = 5
 DEFAULT_VIRAL_SKEW_THRESHOLD = 2.5
 DEFAULT_MIN_LICENSABLE_CLIP_VIEWS = 50000
 DEFAULT_STRONG_PRESENCE_MIN = 8.0
@@ -77,7 +79,10 @@ def evaluate_row(
     vertical_fit_min: float = DEFAULT_VERTICAL_AUDIENCE_FIT_MIN,
     paid_amp_fit_min: float = DEFAULT_PAID_AMP_AUDIENCE_FIT_MIN,
     max_organic_cpm: float = DEFAULT_MAX_ORGANIC_CPM_USD,
+    min_organic_posts: int = DEFAULT_MIN_ORGANIC_POSTS,
 ) -> Dict[str, object]:
+    if min_organic_posts < 1:
+        raise ValueError("min_organic_posts must be positive")
     handle = row["creator_handle"].strip()
     platform = row["platform"].strip()
     niche = row["niche"].strip()
@@ -153,8 +158,16 @@ def evaluate_row(
     if audience_fit is None or not audience_verified:
         flags.append("UNVERIFIED_AUDIENCE_PROOF")
 
-    # Exact Deterministic Decision Tree
-    if organic_baseline < min_organic_baseline:
+    # A historical hit can inform licensing but cannot substitute for recent posts.
+    if len(organic_views) < min_organic_posts:
+        decision = "REQUEST_MORE_ORGANIC_POSTS"
+        flags.append("INSUFFICIENT_ORGANIC_HISTORY")
+        rationale = (
+            f"Only {len(organic_views)} of {min_organic_posts} required organic posts available. "
+            f"Request {min_organic_posts - len(organic_views)} more unboosted posts before "
+            "evaluating a booking or clip license. Treat reach and CPM as provisional."
+        )
+    elif organic_baseline < min_organic_baseline:
         if max_organic_views >= min_licensable_clip_views and presence_score >= strong_presence_min:
             decision = "LICENSE_SINGLE_CLIP_ONLY"
             rationale = (
@@ -284,7 +297,8 @@ def format_markdown(
         f"# Creator Shortlist & Paid-Amplification Screening: `{csv_path.name}`",
         "",
         (
-            f"- **Hard Policy Constants**: "
+            f"- **Screening settings**: "
+            f"`Organic posts >= {int(policy['min_organic_posts'])}` | "
             f"`Organic Floor >= {int(policy['min_organic_baseline']):,}` | "
             f"`Viral Skew > {skew_t:.1f}x -> Median` | "
             f"`Strong Presence >= {float(policy['strong_presence_min']):.1f}` (`Min >= {float(policy['acceptable_presence_min']):.1f}`) | "
@@ -375,7 +389,12 @@ def run_self_tests() -> int:
         ("skew>2.5, median<12k, max_organic=49999, presence=8.5 -> PASS_BELOW_FLOOR", make_row(views="5000|5000|5000|5000|49999", presence="8.5", fit="0.80"), "PASS_BELOW_FLOOR"),
         ("skew>2.5, median<12k, max_organic=90000, presence=7.9 -> PASS_BELOW_FLOOR", make_row(views="7000|7000|7000|7000|90000", presence="7.9", fit="0.80"), "PASS_BELOW_FLOOR"),
         # 6. Boosted post exclusion prevents fake 50k hit or fake 12k baseline
-        ("boosted 120k excluded -> PASS_BELOW_FLOOR", make_row(views="120000|6000|6000|6000|6000", boosted="1|0|0|0|0", presence="9.0", fit="0.85"), "PASS_BELOW_FLOOR"),
+        ("boosted 120k excluded -> PASS_BELOW_FLOOR", make_row(views="120000|6000|6000|6000|6000|6000", boosted="1|0|0|0|0|0", presence="9.0", fit="0.85"), "PASS_BELOW_FLOOR"),
+        ("single hit", make_row(views="420000", boosted="0"), "REQUEST_MORE_ORGANIC_POSTS"),
+        ("four organic posts after filtering", make_row(boosted="1|0|0|0|0"), "REQUEST_MORE_ORGANIC_POSTS"),
+        ("all paid", make_row(boosted="1|1|1|1|1"), "REQUEST_MORE_ORGANIC_POSTS"),
+        ("historical hit with sparse data", dict(make_row(views="5000", boosted="0"),
+                                                 historical_organic_hit_views="90000"), "REQUEST_MORE_ORGANIC_POSTS"),
         # 7. Presence boundaries (7.4 vs 7.5 vs 7.9 vs 8.0)
         ("presence=7.4 even with fit=0.95 -> PASS_WEAK_PRESENCE", make_row(presence="7.4", fit="0.95"), "PASS_WEAK_PRESENCE"),
         ("presence=7.5 with fit=NA -> REQUEST_AUDIENCE_PROOF", make_row(presence="7.5", fit="NA", verified="false"), "REQUEST_AUDIENCE_PROOF"),
@@ -465,6 +484,10 @@ def main() -> int:
         action="store_true",
         help="Run built-in boundary unit tests verifying exact threshold parity and exit.",
     )
+    ap.add_argument(
+        "--min-organic-posts", type=int, default=DEFAULT_MIN_ORGANIC_POSTS,
+        help="Minimum recent unboosted posts before a decision (default: %(default)s).",
+    )
     args = ap.parse_args()
 
     if args.self_test:
@@ -477,6 +500,7 @@ def main() -> int:
         return 2
 
     policy = {
+        "min_organic_posts": args.min_organic_posts,
         "min_organic_baseline": args.min_organic_baseline,
         "skew_threshold": args.skew_threshold,
         "min_licensable_clip_views": args.min_licensable_clip_views,
@@ -488,7 +512,7 @@ def main() -> int:
     }
 
     if not all(math.isfinite(v) for v in policy.values()) or not (
-        args.min_organic_baseline > 0 and args.skew_threshold > 0 and
+        args.min_organic_posts > 0 and args.min_organic_baseline > 0 and args.skew_threshold > 0 and
         args.min_licensable_clip_views > 0 and args.max_organic_cpm > 0 and
         0 <= args.acceptable_presence_min <= args.strong_presence_min <= 10 and
         0 <= args.paid_amp_fit_min <= args.vertical_fit_min <= 1
@@ -498,19 +522,7 @@ def main() -> int:
     with args.csv_path.open("r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
-            results.append(
-                evaluate_row(
-                    row,
-                    min_organic_baseline=args.min_organic_baseline,
-                    skew_threshold=args.skew_threshold,
-                    min_licensable_clip_views=args.min_licensable_clip_views,
-                    strong_presence_min=args.strong_presence_min,
-                    acceptable_presence_min=args.acceptable_presence_min,
-                    vertical_fit_min=args.vertical_fit_min,
-                    paid_amp_fit_min=args.paid_amp_fit_min,
-                    max_organic_cpm=args.max_organic_cpm,
-                )
-            )
+            results.append(evaluate_row(row, **policy))
 
     if not results:
         ap.error("No creator rows")

@@ -14,6 +14,7 @@ Validates across 1:1 (1080x1080), 4:5 (1080x1350), and 9:16 (1080x1920):
 4. Platform UI overlay safe-zone margins.
 5. Single-delta-per-slide cognitive load budget (visual_deltas <= 1, focal_elements <= 3, word count <= 28).
 6. Multi-locale (Latin + CJK) bounding-box line & height overflow checks.
+7. Pairwise text box intersections within each slide.
 """
 
 from __future__ import annotations
@@ -227,6 +228,7 @@ def lint_spec(
             min_rendered_map: Dict[str, float] = {}
             max_line_util = 0.0
             words_by_locale: Dict[str, int] = {loc: 0 for loc in locales}
+            boxes: List[Tuple[str, float, float, float, float]] = []
 
             for el in elements:
                 el_id = str(el["id"])
@@ -240,6 +242,21 @@ def lint_spec(
                 allow_identical_i18n = el.get("allow_identical_i18n") is True
                 box = el["box"]
                 bx, by, bw, bh = float(box["x"]), float(box["y"]), float(box["width"]), float(box["height"])
+                right, bottom = bx + bw, by + bh
+                if bw <= 0 or bh <= 0 or not all(math.isfinite(v) for v in (bx, by, right, bottom)):
+                    fails.append(f"INVALID_BOX [{el_id}]: use finite coordinates and positive dimensions.")
+                    continue
+
+                # Touching edges have zero area and are valid.
+                for other_id, x1, y1, x2, y2 in boxes:
+                    left, top = max(x1, bx), max(y1, by)
+                    dx, dy = min(x2, right) - left, min(y2, bottom) - top
+                    if dx > 0 and dy > 0:
+                        fails.append(
+                            f"TEXT_BOX_OVERLAP [{other_id} / {el_id}]: "
+                            f"{dx:g}×{dy:g}px at x={left:g}, y={top:g}."
+                        )
+                boxes.append((el_id, bx, by, right, bottom))
 
                 # 1. WCAG Contrast
                 cr = contrast_ratio(fg_hex, bg_hex)
@@ -542,12 +559,34 @@ def run_self_tests() -> int:
     if r_allowed["verdict"] != "EXPORT_READY":
         failures.append(f"allow_identical_i18n=true failed unexpectedly: {r_allowed}")
 
+    geometry_cases = [
+        (200, 912, "TEXT_BOX_OVERLAP"),  # same position
+        (459, 912, "TEXT_BOX_OVERLAP"),  # one pixel of overlap
+        (460, 912, None),                # shared edge
+        (480, 0, "INVALID_BOX"),
+    ]
+    for y, width, expected in geometry_cases:
+        spec = copy.deepcopy(base_spec)
+        elements = spec["variants"][0]["slides"][0]["elements"]
+        second = copy.deepcopy(elements[0])
+        second.update(id="caption", role="body")
+        second["box"].update(y=y, width=width)
+        elements.append(second)
+        report = lint_spec(spec)
+        errors = report["slides"][0]["fails"]
+        if expected is None:
+            if report["verdict"] != "EXPORT_READY":
+                failures.append(f"Adjacent boxes rejected: {errors}")
+        elif report["verdict"] != "BLOCKED" or not any(e.startswith(expected) for e in errors):
+            failures.append(f"Expected {expected} at y={y}, width={width}, got {errors}")
+
     if failures:
         for msg in failures:
             print(f"FAIL: {msg}", file=sys.stderr)
         return 1
 
-    print("SELF_TEST_OK: 7/7 multi-locale adversarial & geometry assertions passed.")
+    count = 7 + len(geometry_cases)
+    print(f"SELF_TEST_OK: {count}/{count} multi-locale adversarial & geometry assertions passed.")
     return 0
 
 

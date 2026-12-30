@@ -34,6 +34,12 @@ python3 skills/creator-screening-and-audit/scripts/evaluate_creators.py \
   --format markdown
 ```
 
+#### Check the sample first
+
+Count recent organic posts after excluding paid posts. The default minimum is **5**. Set `--min-organic-posts N` to a positive integer appropriate for the brief. This is a configurable example, not a statistical guarantee.
+
+If the count falls short, return `REQUEST_MORE_ORGANIC_POSTS` and state how many are missing. Treat reach and CPM as provisional. Defer the decision matrix, including clip licensing, until enough posts are available. A historical hit does not add to the recent sample.
+
 #### Step 1: Boosted Exclusion & Viral-Skew Organic Baseline
 1. Exclude every post with `boosted_flag != 0` to isolate `organic_views`.
 2. Compute `organic_mean` and `organic_median` on `organic_views`, plus `viral_skew = organic_mean / organic_median`.
@@ -57,10 +63,10 @@ python3 skills/creator-screening-and-audit/scripts/evaluate_creators.py \
 | **7c** | `>= 12,000` | `7.5 <= score < 8.0` | `0.35 <= fit < 0.70` (verified) | — | `PASS_WEAK_PRESENCE` | Reject: broad audience (`< 0.70`) relies on paid amplification, which strictly requires `presence_score >= 8.0`. |
 
 ### 3. Hard Guardrails
-- **NEVER trigger `PRIORITY_SIGN_NEGOTIABLE` when `audience_fit < 0.70`**: A creator with `audience_fit = 0.65` and `presence_score = 8.7` routes strictly to `SIGN_FOR_PAID_AMPLIFICATION` (if `organic_cpm <= $40.00`), never Tier 1. Run `--self-test` to verify all 18 boundary assertions.
+- **NEVER trigger `PRIORITY_SIGN_NEGOTIABLE` when `audience_fit < 0.70`**: A creator with `audience_fit = 0.65` and `presence_score = 8.7` routes strictly to `SIGN_FOR_PAID_AMPLIFICATION` (if `organic_cpm <= $40.00`), never Tier 1. Run `--self-test` to verify the boundary cases.
 - **NEVER include boosted posts (`boosted_flag = 1`) in `organic_baseline` or `max_organic_views`**: Paid heating inflates historical views without predicting repeatable organic reach or organic clip hook strength.
 - **NEVER sign low-presence (`< 7.5`) creators just because vertical `audience_fit >= 0.70`**: Stiff teleprompter delivery burns paid-amplification spend.
-- **Separate Creator Re-Signing from Single-Clip Ad Licensing**: Post-campaign or pre-campaign, a single `>= 50,000` organic hit on an otherwise `< 12,000` baseline account warrants clip ad-rights licensing (`LICENSE_SINGLE_CLIP_ONLY`), not a full custom retainer.
+- **Separate Creator Re-Signing from Single-Clip Ad Licensing**: Post-campaign or pre-campaign, a single `>= 50,000` organic hit on an account with sufficient history and a `< 12,000` baseline warrants clip ad-rights licensing (`LICENSE_SINGLE_CLIP_ONLY`), not a full custom retainer.
 
 ### 4. Output Schema
 ```markdown

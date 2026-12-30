@@ -1,11 +1,11 @@
 ---
 name: social-carousel-layout
-description: Deterministic JSON layout linter for 1:1, 4:5, and 9:16 social carousels and launch posters. Enforces 100% multi-locale copy completeness & untranslated-duplicate detection, WCAG 2.1 hex contrast ratios, 375px mobile-feed rendered font legibility, platform UI overlay safe zones, single-delta-per-slide cognitive budgets, and CJK-aware text overflow bounds.
+description: Check social carousel and poster JSON specs for missing translations, overlapping text boxes, low contrast, small type, platform overlays and estimated text overflow before export.
 ---
 
 # Social Carousel & Poster Layout Linter
 
-> **干什么的**：对 `1:1`、`4:5`、`9:16` 社媒多图（Carousel）与功能发布海报的 JSON 排版规范做确定性几何、可读性与多语言完整性校验——强制根级 `"locales"` 非空声明与每个文本元素 **100% 语种非空覆盖**（漏翻、删空或未翻译原样粘贴直接 `BLOCKED` 并以退出码 `1` 拦截），同时精确计算 WCAG 2.1 十六进制对比度、手机信息流 `375px` 真实渲染字号、竖版 UI 遮挡安全区、单页单变量（Single-Delta）认知预算及多语言换行高度溢出。
+> **干什么的**：对 `1:1`、`4:5`、`9:16` 社媒多图（Carousel）与功能发布海报的 JSON 排版规范做确定性几何、可读性与多语言完整性校验——强制根级 `"locales"` 非空声明与每个文本元素 **100% 语种非空覆盖**（漏翻、删空或未翻译原样粘贴直接 `BLOCKED` 并以退出码 `1` 拦截），同时精确计算 WCAG 2.1 十六进制对比度、手机信息流 `375px` 真实渲染字号、竖版 UI 遮挡安全区、单页单变量（Single-Delta）认知预算、文本框重叠及多语言换行高度溢出。
 > **适用落地场景与交付物**：适用于多语言产品发布轮播图、小红书 / Instagram / LinkedIn / Reels / Shorts / TikTok 图文与竖版海报排产前质检；交付逐变体逐页的 `EXPORT_READY` / `BLOCKED` 校验矩阵与像素级修复坐标。
 
 ## Agent Execution Spec
@@ -26,7 +26,7 @@ description: Deterministic JSON layout linter for 1:1, 4:5, and 9:16 social caro
      --require-locales en,de,ja \
      --format markdown
    ```
-2. **Audit All 6 Deterministic Gates (`FAIL` -> `BLOCKED` + Exit Code `1`)**
+2. **Audit All 7 Checks (`FAIL` -> `BLOCKED` + Exit Code `1`)**
    - **`LOCALE_COMPLETENESS & DUPLICATE_GUARD`**:
      - Root `"locales"` must be a non-empty array of unique non-empty strings (`INVALID_ROOT_LOCALES` on empty/missing/duplicate).
      - When `--require-locales` is passed, every required locale must appear in root `"locales"` (`MISSING_REQUIRED_LOCALE`).
@@ -38,6 +38,7 @@ description: Deterministic JSON layout linter for 1:1, 4:5, and 9:16 social caro
      - `1:1` (`1080x1080`): `top >= 72px`, `right >= 64px`, `bottom >= 96px`, `left >= 64px`
      - `4:5` (`1080x1350`): `top >= 80px`, `right >= 64px`, `bottom >= 110px`, `left >= 64px`
      - `9:16` (`1080x1920`): `top >= 220px`, `right >= 132px`, `bottom >= 380px`, `left >= 64px` (clears Reels/Shorts/TikTok top chrome, right engagement rail, and bottom caption drawer)
+   - **`TEXT_BOX_OVERLAP`**: Use finite coordinates and positive dimensions. Two text boxes on the same slide may share an edge. Any positive intersection blocks export. Report both IDs and the intersection, reposition or resize one box, then repeat the checks. Inspect the rendered artwork separately for glyphs, images and shadows outside the declared boxes.
    - **`COGNITIVE_LOAD_BUDGET`**: `0 <= visual_deltas <= 1` per slide, `1 <= focal_elements <= 3`, and slide word count `<= 28` in every locale (`WARN` at `24–28`, `FAIL` at `> 28`).
    - **`LOCALE_OVERFLOW`**: CJK-aware glyph width projection across all `copy_by_locale` strings must fit within `max_lines` and `box.height` (`est_lines * font_px * line_height <= box.height`).
 3. **Patch & Re-Run Until `EXPORT_READY` (`exit 0`)**

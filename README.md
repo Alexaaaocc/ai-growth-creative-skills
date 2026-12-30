@@ -16,7 +16,7 @@ The sample separates two decisions that often get mixed together. Would you comm
 | CREATOR-04 | Audience data is missing | Request a redacted breakdown |
 | CREATOR-05 | One clip reached 420,000 views. The organic median is 7,450. | Review that clip separately |
 
-Run from the repository root. Adjust the example thresholds for your brief with the options listed by `--help`. A reviewer supplies the performance score.
+Run from the repository root. Adjust the example thresholds for your brief with the options listed by `--help`. A reviewer supplies the performance score. By default, fewer than five recent unboosted posts trigger a request for more data. Set `--min-organic-posts` to adjust the minimum.
 
 ```sh
 python3 skills/creator-screening-and-audit/scripts/evaluate_creators.py \
@@ -27,7 +27,7 @@ python3 skills/creator-screening-and-audit/scripts/evaluate_creators.py \
 
 [Read the layout rules](skills/social-carousel-layout/SKILL.md) · [Inspect the ten sample slides](skills/social-carousel-layout/examples/product_launch_carousel.json)
 
-Check a carousel in English, German and Japanese at 4:5 and 9:16. The report flags missing translations, low contrast, estimated text overflow and potential collisions with platform controls. Confirm line breaks in the final artwork.
+Check a carousel in English, German and Japanese at 4:5 and 9:16. The report flags missing translations, low contrast, overlapping text boxes, estimated text overflow and potential collisions with platform controls. Confirm line breaks in the final artwork.
 
 ```sh
 python3 skills/social-carousel-layout/scripts/lint_carousel_spec.py \
