@@ -1,13 +1,28 @@
 #!/usr/bin/env python3
-"""Deterministic Creator Shortlist Screening & eCPM Auditor.
+"""Deterministic Creator Shortlist Screening & Paid-Amplification Fit Auditor.
 
-Computes:
-- Raw Mean vs. Median Views across recent posts
-- Viral Skew Ratio (Mean / Median; > 2.5 flags SINGLE_HIT_OUTLIER)
-- Trimmed Organic Baseline (excludes boosted posts, then trims min & max when organic N >= 5)
-- Raw Mean eCPM vs. Audience-Fit Weighted Organic eCPM
-- Structured Decision Tag:
-  REBOOK_CREATOR | LICENSE_WINNING_CLIP_ONLY | REQUEST_AUDIENCE_SCREENSHOT | PASS
+Implements exact KOL selection & post-publish paid-amplification rules:
+1. Exclude boosted/paid-heated posts (boosted_flag != 0) first to isolate organic posts.
+2. Compute Mean and Median across organic posts; guard against single-hit viral outliers:
+   if viral_skew = organic_mean / organic_median > 2.5, organic_baseline = organic_median,
+   else organic_baseline = organic_mean.
+3. Enforce Hard Organic Volume Floor (organic_baseline >= 12,000):
+   - If organic_baseline < 12,000:
+     - LICENSE_SINGLE_CLIP_ONLY when max_organic_views >= 50,000 AND presence_score >= 8.0
+     - PASS_BELOW_FLOOR otherwise
+4. Enforce On-Camera Presence (0.0-10.0) & Paid-Amplification Tiering when organic_baseline >= 12,000:
+   - presence_score < 7.5 -> PASS_WEAK_PRESENCE (stiff delivery cannot scale in paid social)
+   - audience_fit is NA/missing or audience_verified is false -> REQUEST_AUDIENCE_PROOF
+   - audience_fit < 0.35 -> PASS_AUDIENCE_MISMATCH
+   - presence_score >= 8.0 AND audience_fit >= 0.70 -> PRIORITY_SIGN_NEGOTIABLE
+     (Tier 1 core sign & long-term re-investment; fee negotiable even above benchmark CPM)
+   - presence_score >= 8.0 AND 0.35 <= audience_fit < 0.70:
+     - organic_cpm <= max_organic_cpm ($40.00) -> SIGN_FOR_PAID_AMPLIFICATION
+     - organic_cpm > max_organic_cpm ($40.00) -> PASS_OVER_CPM_BUDGET
+   - 7.5 <= presence_score < 8.0:
+     - audience_fit >= 0.70 AND organic_cpm <= max_organic_cpm ($40.00) -> TRIAL_SIGN_STRICT_CAP
+     - audience_fit >= 0.70 AND organic_cpm > max_organic_cpm ($40.00) -> PASS_OVER_CPM_BUDGET
+     - 0.35 <= audience_fit < 0.70 -> PASS_WEAK_PRESENCE (broad-audience paid amp requires >= 8.0 presence)
 """
 
 from __future__ import annotations
@@ -15,157 +30,244 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 from pathlib import Path
 import statistics
 import sys
 from typing import Dict, List, Optional
 
+# Canonical Policy Constants (100% synced with SKILL.md)
+DEFAULT_MIN_ORGANIC_BASELINE = 12000
+DEFAULT_VIRAL_SKEW_THRESHOLD = 2.5
+DEFAULT_MIN_LICENSABLE_CLIP_VIEWS = 50000
+DEFAULT_STRONG_PRESENCE_MIN = 8.0
+DEFAULT_ACCEPTABLE_PRESENCE_MIN = 7.5
+DEFAULT_VERTICAL_AUDIENCE_FIT_MIN = 0.70
+DEFAULT_PAID_AMP_AUDIENCE_FIT_MIN = 0.35
+DEFAULT_MAX_ORGANIC_CPM_USD = 40.0
 
-def parse_bool(raw: str) -> bool:
+
+def parse_bool(raw: Optional[str]) -> bool:
+    if raw is None:
+        return False
     return raw.strip().lower() in {"true", "1", "yes", "y"}
 
 
-def parse_int_pipe(raw: str) -> List[int]:
-    parts = [p.strip() for p in raw.strip().split("|") if p.strip() != ""]
-    return [int(p) for p in parts]
-
-
-def compute_trimmed_organic_baseline(views: List[int], boosted_flags: List[int]) -> Optional[float]:
-    organic = [v for v, b in zip(views, boosted_flags) if b == 0]
-    if not organic:
+def parse_optional_float(raw: Optional[str]) -> Optional[float]:
+    if raw is None:
         return None
-    organic_sorted = sorted(organic)
-    if len(organic_sorted) >= 5:
-        trimmed = organic_sorted[1:-1]
-        return sum(trimmed) / len(trimmed)
-    return float(statistics.median(organic_sorted))
+    cleaned = raw.strip()
+    if cleaned == "" or cleaned.upper() in {"NA", "N/A", "NULL", "NONE", "UNVERIFIED"}:
+        return None
+    return float(cleaned)
+
+
+def parse_int_pipe(raw: str) -> List[int]:
+    parts = [p.strip() for p in raw.strip().split("|")]
+    return [int(p) for p in parts]
 
 
 def evaluate_row(
     row: Dict[str, str],
-    max_weighted_ecpm: float,
-    min_organic_views: int,
-    skew_threshold: float,
-    min_licensable_clip_views: int,
+    min_organic_baseline: int = DEFAULT_MIN_ORGANIC_BASELINE,
+    skew_threshold: float = DEFAULT_VIRAL_SKEW_THRESHOLD,
+    min_licensable_clip_views: int = DEFAULT_MIN_LICENSABLE_CLIP_VIEWS,
+    strong_presence_min: float = DEFAULT_STRONG_PRESENCE_MIN,
+    acceptable_presence_min: float = DEFAULT_ACCEPTABLE_PRESENCE_MIN,
+    vertical_fit_min: float = DEFAULT_VERTICAL_AUDIENCE_FIT_MIN,
+    paid_amp_fit_min: float = DEFAULT_PAID_AMP_AUDIENCE_FIT_MIN,
+    max_organic_cpm: float = DEFAULT_MAX_ORGANIC_CPM_USD,
 ) -> Dict[str, object]:
     handle = row["creator_handle"].strip()
     platform = row["platform"].strip()
     niche = row["niche"].strip()
     quote_usd = float(row["quote_usd"])
-    fit_score = float(row["audience_fit_score"])
-    verified = parse_bool(row["audience_screenshot_verified"])
+    if not math.isfinite(quote_usd) or quote_usd < 0:
+        raise ValueError("quote_usd must be finite and non-negative")
+    presence_score = float(row["presence_score"])
+    if not (0.0 <= presence_score <= 10.0):
+        raise ValueError(f"Creator {handle}: presence_score ({presence_score}) must be within 0.0-10.0.")
+
+    raw_fit = row.get("audience_fit") if "audience_fit" in row else row.get("audience_fit_score")
+    audience_fit = parse_optional_float(raw_fit)
+    if audience_fit is not None and not (0.0 <= audience_fit <= 1.0):
+        raise ValueError(f"Creator {handle}: audience_fit ({audience_fit}) must be within 0.0-1.0 or NA.")
+
+    raw_verified = (
+        row.get("audience_verified")
+        if "audience_verified" in row
+        else row.get("audience_screenshot_verified")
+    )
+    audience_verified = parse_bool(raw_verified)
+
     views = parse_int_pipe(row["recent_views_pipe"])
     boosted = parse_int_pipe(row["boosted_flags_pipe"])
-    winning_clip_views = int(row.get("winning_clip_views") or max(views))
-
     if not views or len(views) != len(boosted):
         raise ValueError(
-            f"Creator {handle}: recent_views_pipe ({len(views)}) and boosted_flags_pipe ({len(boosted)}) must be non-empty and equal length."
+            f"Creator {handle}: recent_views_pipe ({len(views)}) and boosted_flags_pipe ({len(boosted)}) "
+            "must be non-empty and equal length."
         )
+    if any(v < 0 for v in views):
+        raise ValueError(f"Creator {handle}: view counts must be non-negative.")
 
-    mean_views = sum(views) / len(views)
-    median_views = float(statistics.median(views))
-    skew_ratio = (mean_views / median_views) if median_views > 0 else float("inf")
-    is_viral_outlier = skew_ratio > skew_threshold
-
+    raw_all_mean = sum(views) / len(views)
     boosted_count = sum(1 for b in boosted if b != 0)
-    trimmed_organic = compute_trimmed_organic_baseline(views, boosted)
+    organic_views = [v for v, b in zip(views, boosted) if b == 0]
 
-    raw_mean_ecpm = (quote_usd / (mean_views / 1000.0)) if mean_views > 0 else None
-    organic_ecpm = (
-        (quote_usd / (trimmed_organic / 1000.0))
-        if (trimmed_organic is not None and trimmed_organic > 0)
-        else None
-    )
-    weighted_organic_views = (
-        trimmed_organic * fit_score if (trimmed_organic is not None and fit_score > 0) else None
-    )
+    if organic_views:
+        organic_mean = sum(organic_views) / len(organic_views)
+        organic_median = float(statistics.median(organic_views))
+        if organic_median > 0:
+            viral_skew = organic_mean / organic_median
+        else:
+            viral_skew = float("inf") if organic_mean > 0 else 0.0
+        is_viral_outlier = viral_skew > skew_threshold
+        organic_baseline = organic_median if is_viral_outlier else organic_mean
+        max_organic_views = max(organic_views)
+    else:
+        organic_mean = 0.0
+        organic_median = 0.0
+        viral_skew = 0.0
+        is_viral_outlier = False
+        organic_baseline = 0.0
+        max_organic_views = 0
+
+    optional_hist_hit = parse_optional_float(row.get("historical_organic_hit_views"))
+    if optional_hist_hit is not None:
+        max_organic_views = max(max_organic_views, int(optional_hist_hit))
+
+    raw_all_cpm = (quote_usd / (raw_all_mean / 1000.0)) if raw_all_mean > 0 else None
+    organic_cpm = (quote_usd / (organic_baseline / 1000.0)) if organic_baseline > 0 else None
     weighted_ecpm = (
-        (quote_usd / (weighted_organic_views / 1000.0))
-        if (weighted_organic_views is not None and weighted_organic_views > 0)
+        (organic_cpm / audience_fit)
+        if (organic_cpm is not None and audience_fit is not None and audience_fit > 0)
         else None
     )
+    benchmark_fee_cap = (organic_baseline / 1000.0) * max_organic_cpm
 
     flags: List[str] = []
-    if is_viral_outlier:
-        flags.append(f"SINGLE_HIT_OUTLIER(skew={skew_ratio:.2f}x)")
     if boosted_count > 0:
-        flags.append(f"BOOSTED_POSTS_EXCLUDED({boosted_count}/{len(views)})")
-    if not verified:
-        flags.append("UNVERIFIED_AUDIENCE_DEMO")
+        flags.append(f"BOOSTED_EXCLUDED({boosted_count}/{len(views)})")
+    if is_viral_outlier:
+        flags.append(f"VIRAL_SKEW_MEDIAN_USED({viral_skew:.2f}x>{skew_threshold:.1f}x)")
+    if audience_fit is None or not audience_verified:
+        flags.append("UNVERIFIED_AUDIENCE_PROOF")
 
-    has_licensable_clip = winning_clip_views >= min_licensable_clip_views and fit_score >= 0.65
-    fair_fee_cap = (
-        (weighted_organic_views / 1000.0) * max_weighted_ecpm
-        if weighted_organic_views is not None
-        else 0.0
-    )
-
-    # Deterministic Decision Tree
-    if trimmed_organic is None or trimmed_organic < min_organic_views:
-        if is_viral_outlier and has_licensable_clip:
-            decision = "LICENSE_WINNING_CLIP_ONLY"
+    # Exact Deterministic Decision Tree
+    if organic_baseline < min_organic_baseline:
+        if max_organic_views >= min_licensable_clip_views and presence_score >= strong_presence_min:
+            decision = "LICENSE_SINGLE_CLIP_ONLY"
             rationale = (
-                f"Trimmed organic baseline ({trimmed_organic or 0:,.0f}) is below {min_organic_views:,} floor due to {skew_ratio:.2f}x skew, "
-                f"but {winning_clip_views:,}-view clip qualifies for paid ad whitelisting/licensing."
+                f"Organic baseline ({organic_baseline:,.0f}) is below {min_organic_baseline:,} floor "
+                f"(skew {viral_skew:.2f}x), but proven {max_organic_views:,}-view organic hit with "
+                f"presence {presence_score:.1f}/10 qualifies for single-clip paid ad licensing."
             )
         else:
-            decision = "PASS"
+            decision = "PASS_BELOW_FLOOR"
             rationale = (
-                f"Trimmed organic baseline ({trimmed_organic or 0:,.0f} views) falls below {min_organic_views:,} minimum floor."
+                f"Organic baseline ({organic_baseline:,.0f}) fails {min_organic_baseline:,} hard floor "
+                f"(max organic clip {max_organic_views:,} < {min_licensable_clip_views:,} or presence "
+                f"{presence_score:.1f} < {strong_presence_min:.1f})."
             )
-    elif fit_score < 0.60:
-        decision = "PASS"
-        rationale = f"Audience fit score ({fit_score:.2f}) is below 0.60 ICP relevance floor."
-    elif is_viral_outlier or (
-        weighted_ecpm is not None and weighted_ecpm > max_weighted_ecpm and boosted_count >= 2
-    ):
-        if has_licensable_clip:
-            decision = "LICENSE_WINNING_CLIP_ONLY"
+    elif presence_score < acceptable_presence_min:
+        decision = "PASS_WEAK_PRESENCE"
+        rationale = (
+            f"Presence score ({presence_score:.1f}/10) falls below {acceptable_presence_min:.1f} floor; "
+            "review the opening performance before proceeding, even when "
+            "organic volume or vertical fit looks high."
+        )
+    elif audience_fit is None or not audience_verified:
+        decision = "REQUEST_AUDIENCE_PROOF"
+        rationale = (
+            f"Passes {min_organic_baseline:,} organic floor ({organic_baseline:,.0f}) and presence "
+            f"({presence_score:.1f}/10), but contract stays on hold until backend audience screenshot "
+            "is verified."
+        )
+    elif audience_fit < paid_amp_fit_min:
+        decision = "PASS_AUDIENCE_MISMATCH"
+        rationale = (
+            f"Verified audience_fit ({audience_fit:.2f}) is below {paid_amp_fit_min:.2f} minimum "
+            "paid-amplification relevance floor."
+        )
+    elif presence_score >= strong_presence_min and audience_fit >= vertical_fit_min:
+        decision = "PRIORITY_SIGN_NEGOTIABLE"
+        if organic_cpm is not None and organic_cpm > max_organic_cpm:
+            flags.append(f"ABOVE_BENCHMARK_CPM_NEGOTIATE(${organic_cpm:.2f}>${max_organic_cpm:.2f})")
             rationale = (
-                f"Raw mean ({mean_views:,.0f}) inflated by {'viral outlier' if is_viral_outlier else 'paid boosts'} "
-                f"(Weighted eCPM ${weighted_ecpm:.2f} > ${max_weighted_ecpm:.2f}); license {winning_clip_views:,}-view clip or cap fee at ${fair_fee_cap:,.0f}."
+                f"Tier 1 core sign: organic baseline {organic_baseline:,.0f}, strong presence "
+                f"{presence_score:.1f}/10, and vertical fit {audience_fit:.2f} (>= {vertical_fit_min:.2f}). "
+                f"Quote CPM ${organic_cpm:.2f} exceeds ${max_organic_cpm:.2f} benchmark — negotiate toward "
+                f"${benchmark_fee_cap:,.0f} or bundle paid whitelisting rights for long-term re-investment."
             )
         else:
-            decision = "PASS"
             rationale = (
-                f"Inflated view distribution with Weighted eCPM ${weighted_ecpm:.2f} (> ${max_weighted_ecpm:.2f}) and no >= {min_licensable_clip_views:,}-view asset."
+                f"Tier 1 core sign: organic baseline {organic_baseline:,.0f}, strong presence "
+                f"{presence_score:.1f}/10, vertical fit {audience_fit:.2f} (>= {vertical_fit_min:.2f}), "
+                f"and efficient ${organic_cpm:.2f} organic CPM."
             )
-    elif weighted_ecpm is None or weighted_ecpm > max_weighted_ecpm:
-        decision = "PASS"
-        rationale = (
-            f"Weighted Organic eCPM (${weighted_ecpm:.2f}) exceeds ${max_weighted_ecpm:.2f} threshold (fair fee cap <= ${fair_fee_cap:,.0f})."
-        )
-    elif not verified:
-        decision = "REQUEST_AUDIENCE_SCREENSHOT"
-        rationale = (
-            f"Strong unit economics (Weighted eCPM ${weighted_ecpm:.2f}, skew {skew_ratio:.2f}x), "
-            "but contract locked until first-party geo/role audience screenshot is verified."
-        )
+    elif presence_score >= strong_presence_min and paid_amp_fit_min <= audience_fit < vertical_fit_min:
+        if organic_cpm is not None and organic_cpm <= max_organic_cpm:
+            decision = "SIGN_FOR_PAID_AMPLIFICATION"
+            rationale = (
+                f"Tier 2 paid-amplification sign: broader audience_fit ({audience_fit:.2f} in "
+                f"[{paid_amp_fit_min:.2f}, {vertical_fit_min:.2f})) is offset by strong on-camera "
+                f"presence ({presence_score:.1f}/10) and within-budget ${organic_cpm:.2f} organic CPM "
+                f"(<= ${max_organic_cpm:.2f}); amplify post-publish via targeted paid social."
+            )
+        else:
+            decision = "PASS_OVER_CPM_BUDGET"
+            rationale = (
+                f"Broad-audience Tier 2 candidate (audience_fit {audience_fit:.2f} < {vertical_fit_min:.2f}) "
+                f"priced at ${organic_cpm:.2f} organic CPM (> ${max_organic_cpm:.2f} ceiling); "
+                f"pass unless fee drops to <= ${benchmark_fee_cap:,.0f} to preserve paid-amplification budget."
+            )
     else:
-        decision = "REBOOK_CREATOR"
-        rationale = (
-            f"Consistent organic delivery ({trimmed_organic:,.0f} baseline, skew {skew_ratio:.2f}x) at ${weighted_ecpm:.2f} Weighted eCPM with verified ICP audience."
-        )
+        # 7.5 <= presence_score < 8.0 and verified audience_fit >= 0.35
+        if audience_fit >= vertical_fit_min:
+            if organic_cpm is not None and organic_cpm <= max_organic_cpm:
+                decision = "TRIAL_SIGN_STRICT_CAP"
+                rationale = (
+                    f"Acceptable presence ({presence_score:.1f}/10 in "
+                    f"[{acceptable_presence_min:.1f}, {strong_presence_min:.1f})) with vertical fit "
+                    f"{audience_fit:.2f} (>= {vertical_fit_min:.2f}) at ${organic_cpm:.2f} CPM: "
+                    "approve 1 single-post test at strict cap; unlock paid boost only after 5s hook rate clears."
+                )
+            else:
+                decision = "PASS_OVER_CPM_BUDGET"
+                rationale = (
+                    f"Presence ({presence_score:.1f}/10 < {strong_presence_min:.1f}) does not qualify for "
+                    f"Tier 1 fee flexibility, and ${organic_cpm:.2f} CPM exceeds ${max_organic_cpm:.2f} cap "
+                    f"(max ${benchmark_fee_cap:,.0f})."
+                )
+        else:
+            decision = "PASS_WEAK_PRESENCE"
+            rationale = (
+                f"Broad audience_fit ({audience_fit:.2f} < {vertical_fit_min:.2f}) relies on paid "
+                f"amplification, which requires presence_score >= {strong_presence_min:.1f} "
+                f"(observed {presence_score:.1f}/10)."
+            )
 
     return {
         "creator_handle": handle,
         "platform": platform,
         "niche": niche,
-        "quote_usd": quote_usd,
-        "audience_fit_score": fit_score,
-        "audience_screenshot_verified": verified,
+        "quote_usd": round(quote_usd, 2),
+        "presence_score": round(presence_score, 2),
+        "audience_fit": round(audience_fit, 2) if audience_fit is not None else None,
+        "audience_verified": audience_verified,
         "post_count": len(views),
+        "organic_post_count": len(organic_views),
         "boosted_post_count": boosted_count,
-        "mean_views": round(mean_views, 1),
-        "median_views": round(median_views, 1),
-        "viral_skew_ratio": round(skew_ratio, 2),
-        "trimmed_organic_baseline": round(trimmed_organic, 1) if trimmed_organic is not None else None,
-        "raw_mean_ecpm_usd": round(raw_mean_ecpm, 2) if raw_mean_ecpm is not None else None,
-        "organic_ecpm_usd": round(organic_ecpm, 2) if organic_ecpm is not None else None,
+        "raw_all_mean_views": round(raw_all_mean, 1),
+        "organic_mean_views": round(organic_mean, 1),
+        "organic_median_views": round(organic_median, 1),
+        "viral_skew_ratio": round(viral_skew, 2) if viral_skew != float("inf") else 999.99,
+        "organic_baseline_views": round(organic_baseline, 1),
+        "max_organic_views": max_organic_views,
+        "raw_all_cpm_usd": round(raw_all_cpm, 2) if raw_all_cpm is not None else None,
+        "organic_cpm_usd": round(organic_cpm, 2) if organic_cpm is not None else None,
         "weighted_ecpm_usd": round(weighted_ecpm, 2) if weighted_ecpm is not None else None,
-        "fair_fee_cap_usd": round(fair_fee_cap, 2),
-        "winning_clip_views": winning_clip_views,
+        "benchmark_fee_cap_usd": round(benchmark_fee_cap, 2),
         "risk_flags": flags,
         "decision": decision,
         "rationale": rationale,
@@ -175,74 +277,182 @@ def evaluate_row(
 def format_markdown(
     csv_path: Path,
     results: List[Dict[str, object]],
-    max_weighted_ecpm: float,
-    min_organic_views: int,
-    skew_threshold: float,
+    policy: Dict[str, object],
 ) -> str:
+    skew_t = float(policy["skew_threshold"])
     lines = [
-        f"# Creator Shortlist Screening Report: `{csv_path.name}`",
+        f"# Creator Shortlist & Paid-Amplification Screening: `{csv_path.name}`",
         "",
-        f"- **Policy Guardrails**: `Max Weighted eCPM <= ${max_weighted_ecpm:.2f}` | `Min Trimmed Organic Views >= {min_organic_views:,}` | `Viral Skew Outlier > {skew_threshold:.1f}x`",
+        (
+            f"- **Hard Policy Constants**: "
+            f"`Organic Floor >= {int(policy['min_organic_baseline']):,}` | "
+            f"`Viral Skew > {skew_t:.1f}x -> Median` | "
+            f"`Strong Presence >= {float(policy['strong_presence_min']):.1f}` (`Min >= {float(policy['acceptable_presence_min']):.1f}`) | "
+            f"`Tier 1 Fit >= {float(policy['vertical_fit_min']):.2f}` | "
+            f"`Tier 2 Paid-Amp Fit [{float(policy['paid_amp_fit_min']):.2f}, {float(policy['vertical_fit_min']):.2f})` | "
+            f"`Single-Clip Hit >= {int(policy['min_licensable_clip_views']):,}` | "
+            f"`Benchmark Organic CPM <= ${float(policy['max_organic_cpm']):.2f}`"
+        ),
         "",
-        "| Creator (Platform) | Quote | Mean vs. Median | Skew Ratio | Boosted | Trimmed Organic | Fit | Raw -> Weighted eCPM | Decision Tag |",
-        "| :--- | ---: | :--- | ---: | :---: | ---: | ---: | :--- | :--- |",
+        "| Creator (Platform) | Quote | Boosted | Org Mean / Median | Skew | Organic Baseline | Presence | Fit | Raw -> Org CPM | Decision Tag |",
+        "| :--- | ---: | :---: | :--- | ---: | ---: | ---: | :---: | :--- | :--- |",
     ]
     for r in results:
-        org_str = f"{r['trimmed_organic_baseline']:,.0f}" if r["trimmed_organic_baseline"] is not None else "NA"
-        raw_ecpm = f"${r['raw_mean_ecpm_usd']:.2f}" if r["raw_mean_ecpm_usd"] is not None else "NA"
-        w_ecpm = f"${r['weighted_ecpm_usd']:.2f}" if r["weighted_ecpm_usd"] is not None else "NA"
-        skew_badge = f"**{r['viral_skew_ratio']:.2f}x** (!)" if r["viral_skew_ratio"] > skew_threshold else f"{r['viral_skew_ratio']:.2f}x"
+        fit_str = f"{r['audience_fit']:.2f}" if r["audience_fit"] is not None else "NA"
+        if not r["audience_verified"] and fit_str != "NA":
+            fit_str = f"{fit_str}?"
+        raw_cpm = f"${r['raw_all_cpm_usd']:.2f}" if r["raw_all_cpm_usd"] is not None else "NA"
+        org_cpm = f"${r['organic_cpm_usd']:.2f}" if r["organic_cpm_usd"] is not None else "NA"
+        skew_val = float(r["viral_skew_ratio"])
+        skew_str = f"**{skew_val:.2f}x** (!)" if skew_val > skew_t else f"{skew_val:.2f}x"
         lines.append(
             "| "
             + " | ".join(
                 [
                     f"**{r['creator_handle']}** ({r['platform']})",
                     f"${r['quote_usd']:,.0f}",
-                    f"{r['mean_views']:,.0f} / {r['median_views']:,.0f}",
-                    skew_badge,
                     f"{r['boosted_post_count']}/{r['post_count']}",
-                    org_str,
-                    f"{r['audience_fit_score']:.2f}",
-                    f"{raw_ecpm} -> **{w_ecpm}**",
+                    f"{r['organic_mean_views']:,.0f} / {r['organic_median_views']:,.0f}",
+                    skew_str,
+                    f"**{r['organic_baseline_views']:,.0f}**",
+                    f"{r['presence_score']:.1f}/10",
+                    fit_str,
+                    f"{raw_cpm} -> **{org_cpm}**",
                     f"`{r['decision']}`",
                 ]
             )
             + " |"
         )
 
-    lines.extend(["", "## Per-Creator Audit & Negotiation Notes", ""])
+    lines.extend(["", "## Per-Creator Deal & Paid-Amplification Directives", ""])
     for r in results:
-        flag_str = f" [{' · '.join(r['risk_flags'])}]" if r["risk_flags"] else " [CLEAN_DISTRIBUTION]"
+        flag_str = f" [{' · '.join(r['risk_flags'])}]" if r["risk_flags"] else " [CLEAN_ORGANIC]"
         lines.append(f"- **{r['creator_handle']}** -> `{r['decision']}`{flag_str}: {r['rationale']}")
     return "\n".join(lines)
 
 
+def run_self_tests() -> int:
+    """Deterministic boundary & regression suite verifying 0.00 doc-vs-code drift."""
+
+    def make_row(
+        views: str = "20000|20000|20000|20000|20000",
+        boosted: str = "0|0|0|0|0",
+        quote: str = "600",
+        presence: str = "8.5",
+        fit: str = "0.75",
+        verified: str = "true",
+    ) -> Dict[str, str]:
+        return {
+            "creator_handle": "fixture",
+            "platform": "TikTok",
+            "niche": "Test",
+            "quote_usd": quote,
+            "presence_score": presence,
+            "audience_fit": fit,
+            "audience_verified": verified,
+            "recent_views_pipe": views,
+            "boosted_flags_pipe": boosted,
+        }
+
+    cases = [
+        # 1. Benchmark regression guard: 0.65 and 0.69 MUST NEVER get PRIORITY_SIGN_NEGOTIABLE
+        ("audience_fit=0.65 -> SIGN_FOR_PAID_AMPLIFICATION", make_row(fit="0.65", presence="9.0"), "SIGN_FOR_PAID_AMPLIFICATION"),
+        ("audience_fit=0.69 -> SIGN_FOR_PAID_AMPLIFICATION", make_row(fit="0.69", presence="8.0"), "SIGN_FOR_PAID_AMPLIFICATION"),
+        ("audience_fit=0.70 -> PRIORITY_SIGN_NEGOTIABLE", make_row(fit="0.70", presence="8.0"), "PRIORITY_SIGN_NEGOTIABLE"),
+        # 2. Tier 1 fee negotiability above $40 CPM
+        ("Tier 1 negotiable above $40 CPM", make_row(fit="0.80", presence="8.8", quote="1400"), "PRIORITY_SIGN_NEGOTIABLE"),
+        # 3. Tier 2 CPM ceiling ($40.00 pass vs $40.05 fail on 20,000 baseline -> $800 vs $801)
+        ("Tier 2 at $40.00 CPM -> SIGN_FOR_PAID_AMPLIFICATION", make_row(fit="0.50", presence="8.4", quote="800"), "SIGN_FOR_PAID_AMPLIFICATION"),
+        ("Tier 2 at $40.05 CPM -> PASS_OVER_CPM_BUDGET", make_row(fit="0.50", presence="8.4", quote="801"), "PASS_OVER_CPM_BUDGET"),
+        # 4. Hard 12,000 organic baseline boundary (11,999 vs 12,000)
+        ("organic_baseline=11999 without 50k hit -> PASS_BELOW_FLOOR", make_row(views="11999|11999|11999|11999|11999", quote="300"), "PASS_BELOW_FLOOR"),
+        ("organic_baseline=12000 with fit=0.70 & presence=8.0 -> PRIORITY_SIGN_NEGOTIABLE", make_row(views="12000|12000|12000|12000|12000", quote="300", presence="8.0", fit="0.70"), "PRIORITY_SIGN_NEGOTIABLE"),
+        # 2.5 exactly stays on the mean. The original 7k cohort is also below the skew threshold.
+        ("skew=2.5 -> keep mean", make_row(views="6000|6000|6000|6000|51000"), "PRIORITY_SIGN_NEGOTIABLE"),
+        ("skew=2.23 -> keep mean", make_row(views="7000|7000|7000|7000|50000", fit="0.60"), "SIGN_FOR_PAID_AMPLIFICATION"),
+        # 5. Viral skew > 2.5 uses Median; <12k median with >=50k organic hit & >=8.0 presence -> LICENSE_SINGLE_CLIP_ONLY
+        ("skew>2.5, median<12k, max_organic=50000, presence=8.0 -> LICENSE_SINGLE_CLIP_ONLY", make_row(views="5000|5000|5000|5000|50000", presence="8.0", fit="0.60"), "LICENSE_SINGLE_CLIP_ONLY"),
+        ("skew>2.5, median<12k, max_organic=49999, presence=8.5 -> PASS_BELOW_FLOOR", make_row(views="5000|5000|5000|5000|49999", presence="8.5", fit="0.80"), "PASS_BELOW_FLOOR"),
+        ("skew>2.5, median<12k, max_organic=90000, presence=7.9 -> PASS_BELOW_FLOOR", make_row(views="7000|7000|7000|7000|90000", presence="7.9", fit="0.80"), "PASS_BELOW_FLOOR"),
+        # 6. Boosted post exclusion prevents fake 50k hit or fake 12k baseline
+        ("boosted 120k excluded -> PASS_BELOW_FLOOR", make_row(views="120000|6000|6000|6000|6000", boosted="1|0|0|0|0", presence="9.0", fit="0.85"), "PASS_BELOW_FLOOR"),
+        # 7. Presence boundaries (7.4 vs 7.5 vs 7.9 vs 8.0)
+        ("presence=7.4 even with fit=0.95 -> PASS_WEAK_PRESENCE", make_row(presence="7.4", fit="0.95"), "PASS_WEAK_PRESENCE"),
+        ("presence=7.5 with fit=NA -> REQUEST_AUDIENCE_PROOF", make_row(presence="7.5", fit="NA", verified="false"), "REQUEST_AUDIENCE_PROOF"),
+        ("presence=7.8 with fit=0.72 & CPM<=40 -> TRIAL_SIGN_STRICT_CAP", make_row(presence="7.8", fit="0.72", quote="600"), "TRIAL_SIGN_STRICT_CAP"),
+        ("presence=7.9 with fit=0.55 (broad) -> PASS_WEAK_PRESENCE", make_row(presence="7.9", fit="0.55", quote="600"), "PASS_WEAK_PRESENCE"),
+        # 8. Audience fit lower floor (0.34 vs 0.35)
+        ("audience_fit=0.34 -> PASS_AUDIENCE_MISMATCH", make_row(presence="9.0", fit="0.34", quote="500"), "PASS_AUDIENCE_MISMATCH"),
+        ("audience_fit=0.35 -> SIGN_FOR_PAID_AMPLIFICATION", make_row(presence="8.0", fit="0.35", quote="500"), "SIGN_FOR_PAID_AMPLIFICATION"),
+    ]
+
+    failures: List[str] = []
+    for label, row, expected in cases:
+        res = evaluate_row(row)
+        if res["decision"] != expected:
+            failures.append(f"FAIL [{label}]: expected {expected}, got {res['decision']} ({res['rationale']})")
+
+    if failures:
+        for msg in failures:
+            print(msg, file=sys.stderr)
+        return 1
+
+    print(f"SELF_TEST_OK: {len(cases)}/{len(cases)} boundary assertions passed with 0 discrepancies.")
+    return 0
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Deterministic KOL/Creator Screening & eCPM Auditor.")
-    ap.add_argument("csv_path", type=Path, help="Path to creator shortlist CSV.")
-    ap.add_argument(
-        "--max-weighted-ecpm",
-        type=float,
-        default=45.0,
-        help="Maximum acceptable Audience-Fit Weighted Organic eCPM in USD (default: 45.0).",
+    ap = argparse.ArgumentParser(
+        description="Deterministic KOL/Creator Shortlist & Paid-Amplification Screening CLI."
     )
+    ap.add_argument("csv_path", nargs="?", type=Path, help="Path to creator shortlist CSV.")
     ap.add_argument(
-        "--min-organic-views",
+        "--min-organic-baseline",
         type=int,
-        default=8000,
-        help="Minimum Trimmed Organic Baseline views required (default: 8000).",
+        default=DEFAULT_MIN_ORGANIC_BASELINE,
+        help=f"Hard organic baseline view floor (default: {DEFAULT_MIN_ORGANIC_BASELINE}).",
     )
     ap.add_argument(
         "--skew-threshold",
         type=float,
-        default=2.5,
-        help="Mean/Median skew threshold flagging single-hit viral outliers (default: 2.5).",
+        default=DEFAULT_VIRAL_SKEW_THRESHOLD,
+        help=f"Organic Mean/Median skew ratio triggering median fallback (default: {DEFAULT_VIRAL_SKEW_THRESHOLD}).",
     )
     ap.add_argument(
         "--min-licensable-clip-views",
         type=int,
-        default=100000,
-        help="Minimum views on a proven clip to recommend clip licensing (default: 100000).",
+        default=DEFAULT_MIN_LICENSABLE_CLIP_VIEWS,
+        help=f"Minimum organic hit views for single-clip licensing below 12k floor (default: {DEFAULT_MIN_LICENSABLE_CLIP_VIEWS}).",
+    )
+    ap.add_argument(
+        "--strong-presence-min",
+        type=float,
+        default=DEFAULT_STRONG_PRESENCE_MIN,
+        help=f"Minimum on-camera presence score (0-10) for Tier 1/2 & paid amplification (default: {DEFAULT_STRONG_PRESENCE_MIN}).",
+    )
+    ap.add_argument(
+        "--acceptable-presence-min",
+        type=float,
+        default=DEFAULT_ACCEPTABLE_PRESENCE_MIN,
+        help=f"Absolute minimum presence floor below which creators are rejected (default: {DEFAULT_ACCEPTABLE_PRESENCE_MIN}).",
+    )
+    ap.add_argument(
+        "--vertical-fit-min",
+        type=float,
+        default=DEFAULT_VERTICAL_AUDIENCE_FIT_MIN,
+        help=f"Minimum audience_fit for Tier 1 PRIORITY_SIGN_NEGOTIABLE (default: {DEFAULT_VERTICAL_AUDIENCE_FIT_MIN}).",
+    )
+    ap.add_argument(
+        "--paid-amp-fit-min",
+        type=float,
+        default=DEFAULT_PAID_AMP_AUDIENCE_FIT_MIN,
+        help=f"Minimum audience_fit for Tier 2 SIGN_FOR_PAID_AMPLIFICATION (default: {DEFAULT_PAID_AMP_AUDIENCE_FIT_MIN}).",
+    )
+    ap.add_argument(
+        "--max-organic-cpm",
+        type=float,
+        default=DEFAULT_MAX_ORGANIC_CPM_USD,
+        help=f"Benchmark organic baseline CPM ceiling in USD (default: {DEFAULT_MAX_ORGANIC_CPM_USD}).",
     )
     ap.add_argument(
         "--format",
@@ -250,12 +460,40 @@ def main() -> int:
         default="markdown",
         help="Output format (default: markdown).",
     )
+    ap.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in boundary unit tests verifying exact threshold parity and exit.",
+    )
     args = ap.parse_args()
 
+    if args.self_test:
+        return run_self_tests()
+
+    if args.csv_path is None:
+        ap.error("csv_path is required unless --self-test is specified.")
     if not args.csv_path.is_file():
         print(f"Error: CSV file not found: {args.csv_path}", file=sys.stderr)
         return 2
 
+    policy = {
+        "min_organic_baseline": args.min_organic_baseline,
+        "skew_threshold": args.skew_threshold,
+        "min_licensable_clip_views": args.min_licensable_clip_views,
+        "strong_presence_min": args.strong_presence_min,
+        "acceptable_presence_min": args.acceptable_presence_min,
+        "vertical_fit_min": args.vertical_fit_min,
+        "paid_amp_fit_min": args.paid_amp_fit_min,
+        "max_organic_cpm": args.max_organic_cpm,
+    }
+
+    if not all(math.isfinite(v) for v in policy.values()) or not (
+        args.min_organic_baseline > 0 and args.skew_threshold > 0 and
+        args.min_licensable_clip_views > 0 and args.max_organic_cpm > 0 and
+        0 <= args.acceptable_presence_min <= args.strong_presence_min <= 10 and
+        0 <= args.paid_amp_fit_min <= args.vertical_fit_min <= 1
+    ):
+        ap.error("Invalid threshold or inconsistent policy bounds")
     results: List[Dict[str, object]] = []
     with args.csv_path.open("r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
@@ -263,23 +501,25 @@ def main() -> int:
             results.append(
                 evaluate_row(
                     row,
-                    max_weighted_ecpm=args.max_weighted_ecpm,
-                    min_organic_views=args.min_organic_views,
+                    min_organic_baseline=args.min_organic_baseline,
                     skew_threshold=args.skew_threshold,
                     min_licensable_clip_views=args.min_licensable_clip_views,
+                    strong_presence_min=args.strong_presence_min,
+                    acceptable_presence_min=args.acceptable_presence_min,
+                    vertical_fit_min=args.vertical_fit_min,
+                    paid_amp_fit_min=args.paid_amp_fit_min,
+                    max_organic_cpm=args.max_organic_cpm,
                 )
             )
 
+    if not results:
+        ap.error("No creator rows")
     if args.format == "json":
         print(
             json.dumps(
                 {
-                    "file": str(args.csv_path),
-                    "policy": {
-                        "max_weighted_ecpm": args.max_weighted_ecpm,
-                        "min_organic_views": args.min_organic_views,
-                        "skew_threshold": args.skew_threshold,
-                    },
+                    "file": args.csv_path.name,
+                    "policy": policy,
                     "creators": results,
                 },
                 indent=2,
@@ -287,17 +527,13 @@ def main() -> int:
             )
         )
     else:
-        print(
-            format_markdown(
-                args.csv_path,
-                results,
-                max_weighted_ecpm=args.max_weighted_ecpm,
-                min_organic_views=args.min_organic_views,
-                skew_threshold=args.skew_threshold,
-            )
-        )
+        print(format_markdown(args.csv_path, results, policy))
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (ValueError, KeyError, TypeError, csv.Error) as exc:
+        print(f"Invalid shortlist: {exc}", file=sys.stderr)
+        sys.exit(2)

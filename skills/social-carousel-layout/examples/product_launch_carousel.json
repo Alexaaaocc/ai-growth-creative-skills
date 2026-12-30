@@ -1,6 +1,6 @@
 {
-  "product": "FlowNote 3.0",
-  "campaign": "flownote_3_offline_diff_sync_launch",
+  "product": "Notes Demo",
+  "campaign": "sample_offline_sync",
   "locales": ["en", "de", "ja"],
   "variants": [
     {
@@ -26,9 +26,9 @@
               "bg_hex": "#38BDF8",
               "box": { "x": 84, "y": 110, "width": 460, "height": 56 },
               "copy_by_locale": {
-                "en": "FLOWNOTE 3.0 RELEASE",
-                "de": "FLOWNOTE 3.0 UPDATE",
-                "ja": "FLOWNOTE 3.0 新機能"
+                "en": "NOTES DEMO RELEASE",
+                "de": "NOTES DEMO UPDATE",
+                "ja": "NOTES DEMO 新機能"
               }
             },
             {
@@ -206,9 +206,9 @@
               "bg_hex": "#0B1120",
               "box": { "x": 84, "y": 260, "width": 912, "height": 250 },
               "copy_by_locale": {
-                "en": "Try FlowNote 3.0 free on macOS & iOS.",
-                "de": "FlowNote 3.0 kostenlos für macOS & iOS.",
-                "ja": "FlowNote 3.0を無料で今すぐ体験"
+                "en": "Try Notes Demo free on macOS & iOS.",
+                "de": "Notes Demo kostenlos für macOS & iOS.",
+                "ja": "Notes Demoを無料で今すぐ体験"
               }
             },
             {
@@ -222,9 +222,9 @@
               "bg_hex": "#34D399",
               "box": { "x": 84, "y": 620, "width": 760, "height": 84 },
               "copy_by_locale": {
-                "en": "Download at flownote.dev",
-                "de": "Download auf flownote.dev",
-                "ja": "flownote.dev から入手"
+                "en": "Download at example.org",
+                "de": "Download auf example.org",
+                "ja": "example.org から入手"
               }
             }
           ]
@@ -254,9 +254,9 @@
               "bg_hex": "#38BDF8",
               "box": { "x": 80, "y": 250, "width": 520, "height": 60 },
               "copy_by_locale": {
-                "en": "FLOWNOTE 3.0 RELEASE",
-                "de": "FLOWNOTE 3.0 UPDATE",
-                "ja": "FLOWNOTE 3.0 新機能"
+                "en": "NOTES DEMO RELEASE",
+                "de": "NOTES DEMO UPDATE",
+                "ja": "NOTES DEMO 新機能"
               }
             },
             {
@@ -434,9 +434,9 @@
               "bg_hex": "#0B1120",
               "box": { "x": 80, "y": 440, "width": 840, "height": 260 },
               "copy_by_locale": {
-                "en": "Try FlowNote 3.0 free on macOS & iOS.",
-                "de": "FlowNote 3.0 kostenlos für macOS & iOS.",
-                "ja": "FlowNote 3.0を無料で今すぐ体験"
+                "en": "Try Notes Demo free on macOS & iOS.",
+                "de": "Notes Demo kostenlos für macOS & iOS.",
+                "ja": "Notes Demoを無料で今すぐ体験"
               }
             },
             {
@@ -450,9 +450,9 @@
               "bg_hex": "#34D399",
               "box": { "x": 80, "y": 820, "width": 760, "height": 84 },
               "copy_by_locale": {
-                "en": "Download at flownote.dev",
-                "de": "Download auf flownote.dev",
-                "ja": "flownote.dev から入手"
+                "en": "Download at example.org",
+                "de": "Download auf example.org",
+                "ja": "example.org から入手"
               }
             }
           ]

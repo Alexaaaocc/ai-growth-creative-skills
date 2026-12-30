@@ -1,69 +1,89 @@
 ---
 name: creator-screening-and-audit
-description: Screens KOL/creator shortlists using viral-skew detection (Mean/Median > 2.5), boosted-post exclusion, trimmed organic baselines, and audience-fit weighted eCPM, paired with a 3-anchor timestamped script & rough-cut QA framework.
+description: Screen anonymized creator shortlists and review scripts or rough cuts using configurable example thresholds.
 ---
 
-# Creator Screening & Script/Cut Audit
+# Creator screening and rough-cut review
 
-> **干什么的**：用确定性统计脚本穿透达人近期数据的“单条爆款均值幻觉”和“买量加热注水（Boosted Posts）”，自动计算中位数偏度比（Mean/Median > 2.5 标记单条异常值）、剔除加热帖后的修剪自然基线（Trimmed Organic Baseline）与受众匹配加权 eCPM，并结合三锚点（首现品牌 / 首次实操 / 首次价值验证）审核脚本与粗剪。
-> **适用落地场景与交付物**：适用于 SaaS / 工具产品 KOL 投放选号议价、爆款单条素材买断决策、达人脚本与视频粗剪验收；交付结构化选号决策表（`REBOOK_CREATOR` / `LICENSE_WINNING_CLIP_ONLY` / `REQUEST_AUDIENCE_SCREENSHOT` / `PASS`）及秒级粗剪修改单。
+> 用模拟数据演示如何排除加热帖、识别异常爆款，再结合镜头表现、受众匹配度和预算给出合作建议。审片时记录观众第一次看到问题、操作和结果的时间。
+>
+> All prices, views and cutoffs below are synthetic examples. Use anonymous IDs. Override the defaults to match the brief. A recommendation requires human review and does not predict performance.
 
 ## Agent Execution Spec
 
 ### 1. Input Contract
 - **Mode A — Creator Shortlist Screening (`csv_path`)**:
-  CSV containing `creator_handle`, `platform`, `niche`, `quote_usd`, `audience_fit_score` (`0.0`–`1.0`), `audience_screenshot_verified` (`true` | `false`), `recent_views_pipe` (pipe-delimited recent post views, e.g. `41000|38500|...`), `boosted_flags_pipe` (`0` = organic, `1` = paid boost/Spark), `winning_clip_views`.
-- **Mode B — Script & Rough-Cut 3-Anchor Audit**:
-  Draft creator script or timestamped rough-cut transcript + visual log, audited against the 3 mandatory retention anchors:
-  1. **`First Brand Sight`** (Target: `<= 3.0s` short-form / `<= 15.0s` mid-form integration)
-  2. **`First Product Action`** (Target: `<= 7.0s` short-form / `<= 25.0s` mid-form — real cursor/UI action, never static logo talk)
-  3. **`First Value Proof`** (Target: `<= 13.0s` short-form / `<= 40.0s` mid-form — visible before/after output delta)
+  CSV with columns:
+  - `creator_handle`, `platform`, `niche`, `quote_usd`
+  - `presence_score` (`0.0`–`10.0` rubric: Hook Energy & Eye Contact `0–4` + Natural Pacing vs. Stiff Script-Reading `0–3` + On-Screen Demo Clarity `0–3`)
+  - `audience_fit` (`0.00`–`1.00`, or `NA` when backend demographics screenshot is unverified)
+  - `audience_verified` (`true` | `false`)
+  - `recent_views_pipe` (pipe-delimited recent post views, e.g. `42000|39500|...`)
+  - `boosted_flags_pipe` (`0` = organic post, `1` = paid boost / Spark / heated post)
+- **Mode B — 3-Anchor Script & Rough-Cut Audit**:
+  Draft creator script or timestamped rough-cut log audited against 3 mandatory retention & paid-amplification anchors:
+  1. **`First 5s Pain/Result Visual Hook`** (`<= 00:05` short-form `<= 60s` / `<= 00:15` mid-form `> 60s` — strong on-camera presence + visual contrast problem/result on screen; zero throat-clearing desk monologue)
+  2. **`First Real Product Action`** (`<= 00:10` short-form / `<= 00:25` mid-form — live cursor, tap, or real workflow interaction; never static landing-page or store-listing talk)
+  3. **`Promise-to-Proof Payoff`** (`<= 00:18` short-form / `<= 00:45` mid-form — visible before/after output fulfilling the 5s hook, plus separating creator re-signing from single-clip paid ad licensing)
 
-### 2. Step-by-Step Workflow
-1. **Run Deterministic Creator Evaluator First (Mode A)**
-   Never divide a creator's quote by their raw average views. Execute:
-   ```bash
-   python3 skills/creator-screening-and-audit/scripts/evaluate_creators.py \
-     <path/to/creator_shortlist.csv> \
-     --max-weighted-ecpm 45.0 \
-     --min-organic-views 8000 \
-     --format markdown
-   ```
-2. **Enforce Decision Tag Rules**
-   - **`REBOOK_CREATOR`**: Consistent repeatable organic baseline (`Viral Skew <= 2.5`), `Weighted eCPM <= threshold`, high niche fit (`>= 0.70`), AND verified audience demographics screenshot on file.
-   - **`LICENSE_WINNING_CLIP_ONLY`**: Triggered when `Viral Skew > 2.5` (`SINGLE_HIT_OUTLIER`) or paid boost inflation distorts raw mean, **if** the creator owns a proven high-reach product/workflow clip (`>= 100k views`) worth licensing for paid whitelisting/ads rather than paying a full organic post fee.
-   - **`REQUEST_AUDIENCE_SCREENSHOT`**: Unit economics pass on organic baseline, but first-party analytics screenshot (geo / job-role split) has not been verified yet. Hold contract signature until verified.
-   - **`PASS`**: Trimmed organic baseline falls below floor, weighted eCPM exceeds ceiling without a licensable hit clip, or audience fit is misaligned.
-3. **Audit Script or Rough Cut Against the 3 Anchors (Mode B)**
-   Log exact timestamps (`MM:SS`) for `First Brand Sight`, `First Product Action`, and `First Value Proof` (see `examples/script_cut_review_case.md`). Flag throat-clearing intros, feature-list monologues without UI motion, or delayed payoff frames.
+### 2. Example decision rules
+Run the zero-dependency CLI evaluator first — never compute averages or tiers mentally:
+```bash
+python3 skills/creator-screening-and-audit/scripts/evaluate_creators.py \
+  <path/to/creator_shortlist.csv> \
+  --format markdown
+```
+
+#### Step 1: Boosted Exclusion & Viral-Skew Organic Baseline
+1. Exclude every post with `boosted_flag != 0` to isolate `organic_views`.
+2. Compute `organic_mean` and `organic_median` on `organic_views`, plus `viral_skew = organic_mean / organic_median`.
+3. If `viral_skew > 2.5` (`DEFAULT_VIRAL_SKEW_THRESHOLD = 2.5`), a single viral hit distorts the mean -> set `organic_baseline = organic_median`; otherwise set `organic_baseline = organic_mean`.
+4. Compute `organic_cpm = quote_usd / (organic_baseline / 1000)` against benchmark ceiling `MAX_ORGANIC_CPM_USD = $40.00`.
+
+#### Step 2: Exhaustive Decision Matrix (Evaluated Top-to-Bottom)
+
+| Priority Order | `organic_baseline` | `presence_score` (`0–10`) | `audience_fit` (`0–1` or `NA`) | Additional Condition | Exact Emitted Decision Tag | Operational Action |
+| :---: | :--- | :--- | :--- | :--- | :--- | :--- |
+| **1a** | `< 12,000` | `>= 8.0` | Any | `max_organic_views >= 50,000` | `LICENSE_SINGLE_CLIP_ONLY` | Baseline fails `12,000` floor, so do **not** pay full custom post quote; license the proven `>= 50,000` organic hit clip for paid ad whitelisting. |
+| **1b** | `< 12,000` | Any | Any | `max_organic_views < 50,000` OR `presence_score < 8.0` | `PASS_BELOW_FLOOR` | Reject: fails hard `12,000` organic volume floor without a licensable high-presence hit clip. |
+| **2** | `>= 12,000` | `< 7.5` | Any (even `>= 0.70`) | — | `PASS_WEAK_PRESENCE` | Reject or require re-audition: the performance needs a second review. |
+| **3** | `>= 12,000` | `>= 7.5` | `NA` or `audience_verified = false` | — | `REQUEST_AUDIENCE_PROOF` | Hold contract signature until first-party backend audience demographics screenshot is verified. |
+| **4** | `>= 12,000` | `>= 7.5` | `< 0.35` (verified) | — | `PASS_AUDIENCE_MISMATCH` | Reject: audience overlap `< 0.35` is too off-target even for broad paid amplification. |
+| **5 (Tier 1)** | `>= 12,000` | `>= 8.0` | `>= 0.70` (verified) | Any CPM (`> $40.00` flags negotiable) | `PRIORITY_SIGN_NEGOTIABLE` | **Core Priority Sign (核心优先签约，价格可谈 / 长期复投)**: vertical audience + top on-camera presence. Above `$40.00` organic CPM is **negotiable** (counter-anchor or bundle whitelisting rights), never auto-rejected. |
+| **6a (Tier 2)** | `>= 12,000` | `>= 8.0` | `0.35 <= fit < 0.70` (verified) | `organic_cpm <= $40.00` | `SIGN_FOR_PAID_AMPLIFICATION` | **Sign for Paid Amplification (可签约并靠后期投流定向放大)**: broader audience (`0.35–0.69`, e.g. `0.65`) is acceptable for a limited test under the example budget. |
+| **6b (Tier 2)** | `>= 12,000` | `>= 8.0` | `0.35 <= fit < 0.70` (verified) | `organic_cpm > $40.00` | `PASS_OVER_CPM_BUDGET` | Hold/Pass unless quote drops to `<= $40.00` organic CPM cap so budget remains for post-publish paid amplification. |
+| **7a** | `>= 12,000` | `7.5 <= score < 8.0` | `>= 0.70` (verified) | `organic_cpm <= $40.00` | `TRIAL_SIGN_STRICT_CAP` | Single-video organic test at strict `<= $40.00` CPM cap; unlock paid amplification budget only if live 5s hook retention clears. |
+| **7b** | `>= 12,000` | `7.5 <= score < 8.0` | `>= 0.70` (verified) | `organic_cpm > $40.00` | `PASS_OVER_CPM_BUDGET` | Reject/counter-offer: `< 8.0` presence does not qualify for Tier 1 premium fee flexibility. |
+| **7c** | `>= 12,000` | `7.5 <= score < 8.0` | `0.35 <= fit < 0.70` (verified) | — | `PASS_WEAK_PRESENCE` | Reject: broad audience (`< 0.70`) relies on paid amplification, which strictly requires `presence_score >= 8.0`. |
 
 ### 3. Hard Guardrails
-- **NEVER price sponsorships on Raw Mean Views**: A single `900k` viral meme across nine `7k` posts produces a `96k` mean that overstates expected next-post delivery by `> 12x`. Always price on **Trimmed Organic Baseline**.
-- **NEVER include boosted/Spark posts in organic baseline calculations**: Paid amplification inflates historical view counts without guaranteeing organic distribution on future posts.
-- **NEVER approve wire/contract execution without audience screenshot verification**: Unverified geo/persona fit stays locked at `REQUEST_AUDIENCE_SCREENSHOT`.
-- **Zero Fabricated Creator Metrics**: Only cite view counts, skew ratios, and eCPMs emitted by `evaluate_creators.py` or timestamps explicitly present in the provided script/cut.
+- **NEVER trigger `PRIORITY_SIGN_NEGOTIABLE` when `audience_fit < 0.70`**: A creator with `audience_fit = 0.65` and `presence_score = 8.7` routes strictly to `SIGN_FOR_PAID_AMPLIFICATION` (if `organic_cpm <= $40.00`), never Tier 1. Run `--self-test` to verify all 18 boundary assertions.
+- **NEVER include boosted posts (`boosted_flag = 1`) in `organic_baseline` or `max_organic_views`**: Paid heating inflates historical views without predicting repeatable organic reach or organic clip hook strength.
+- **NEVER sign low-presence (`< 7.5`) creators just because vertical `audience_fit >= 0.70`**: Stiff teleprompter delivery burns paid-amplification spend.
+- **Separate Creator Re-Signing from Single-Clip Ad Licensing**: Post-campaign or pre-campaign, a single `>= 50,000` organic hit on an otherwise `< 12,000` baseline account warrants clip ad-rights licensing (`LICENSE_SINGLE_CLIP_ONLY`), not a full custom retainer.
 
 ### 4. Output Schema
 ```markdown
 ## 1. Creator Shortlist Verdict Table
-<Embed deterministic Markdown table from evaluate_creators.py>
+<Embed exact Markdown table from evaluate_creators.py>
 
-## 2. Deal & Negotiation Directives
-- **`@handle` (`<DECISION_TAG>`)**: `[OBSERVED FACT]` <Skew Ratio, Boosted Post Count, Trimmed Organic Baseline, Weighted eCPM> -> **Concrete Deal Action** (Target counter-offer USD at threshold eCPM, clip-licensing terms, or screenshot request).
+## 2. Deal, Negotiation & Paid-Amplification Directives
+- **`creator ID` (`<DECISION_TAG>`)**: `[OBSERVED FACT]` <Boosted Excluded, Organic Mean/Median, Skew Ratio, Organic Baseline, Presence Score, Audience Fit, Organic CPM> -> **Concrete Action** (Sign + paid-amp plan, Tier 1 fee/whitelisting negotiation anchor, single-clip licensing offer, or audience proof request).
 
 ## 3. 3-Anchor Script / Rough-Cut Audit (When Script/Video Provided)
-| Anchor | Target Window | Observed Timestamp | Status | Concrete Frame/Line Edit |
+| Anchor | Short / Mid Target | Observed Timestamp | Status | Frame-Level Rewrite / Cut |
 | :--- | :---: | :---: | :---: | :--- |
-| First Brand Sight | `<= 00:03` | `<MM:SS>` | `PASS/FAIL` | `<exact cut>` |
-| First Product Action | `<= 00:07` | `<MM:SS>` | `PASS/FAIL` | `<exact UI action>` |
-| First Value Proof | `<= 00:13` | `<MM:SS>` | `PASS/FAIL` | `<exact before/after proof>` |
+| First 5s Pain/Result Visual Hook | `<= 00:05` / `<= 00:15` | `<MM:SS>` | `PASS/FAIL` | `<exact hook & on-camera visual cut>` |
+| First Real Product Action | `<= 00:10` / `<= 00:25` | `<MM:SS>` | `PASS/FAIL` | `<exact live UI interaction>` |
+| Promise-to-Proof Payoff | `<= 00:18` / `<= 00:45` | `<MM:SS>` | `PASS/FAIL` | `<exact before/after result + paid-amp clip verdict>` |
 ```
 
-### 5. Reference Examples
-- 6-creator shortlist dataset (viral outlier, boosted trap, unverified audience hold, niche winners): `skills/creator-screening-and-audit/examples/creator_shortlist.csv`
-- 3-anchor Before/After rough-cut audit case for **SnapLayer**: `skills/creator-screening-and-audit/examples/script_cut_review_case.md`
-- Quick verification:
+### 5. Reference Examples & Self-Test Verification
+- 8-creator de-branded shortlist covering every tier & boundary (`0.65` Tier 2 paid-amp, Tier 1 within/above CPM, viral outlier single-clip license, weak presence reject, boosted `< 12k` reject, unverified audience hold, over-budget Tier 2): [creator_shortlist.csv](examples/creator_shortlist.csv)
+- 18-second edit review: [script_cut_review_case.md](examples/script_cut_review_case.md)
+- Run CLI screening & built-in boundary self-tests:
   ```bash
+  python3 skills/creator-screening-and-audit/scripts/evaluate_creators.py --self-test
   python3 skills/creator-screening-and-audit/scripts/evaluate_creators.py \
     skills/creator-screening-and-audit/examples/creator_shortlist.csv
   ```

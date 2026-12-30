@@ -2,23 +2,31 @@
 """Deterministic Social Carousel & Launch Poster Layout Spec Linter.
 
 Validates across 1:1 (1080x1080), 4:5 (1080x1350), and 9:16 (1080x1920):
-1. WCAG 2.1 relative luminance & hex contrast ratio math (AA / AAA).
-2. Mobile 375px-feed minimum rendered font-size legibility.
-3. Platform UI overlay safe-zone margins.
-4. Single-delta-per-slide cognitive load budget (visual_deltas <= 1, focal_elements <= 3, word count <= 28).
-5. Multi-locale (Latin + CJK) bounding-box line & height overflow checks.
+1. Strict Root & Per-Element Multi-Locale Completeness:
+   - Root JSON must declare a non-empty "locales" array of unique locale codes.
+   - Optional --require-locales enforces required locale presence in root "locales".
+   - Every text element on every slide across every variant MUST provide a non-empty,
+     non-whitespace string for 100% of declared/required locales (MISSING_LOCALE_COPY -> FAIL).
+   - Untranslated duplicate strings across distinct locales fail with UNTRANSLATED_DUPLICATE_COPY
+     unless the element explicitly declares "allow_identical_i18n": true.
+2. WCAG 2.1 relative luminance & hex contrast ratio math (AA / AAA).
+3. Mobile 375px-feed minimum rendered font-size legibility.
+4. Platform UI overlay safe-zone margins.
+5. Single-delta-per-slide cognitive load budget (visual_deltas <= 1, focal_elements <= 3, word count <= 28).
+6. Multi-locale (Latin + CJK) bounding-box line & height overflow checks.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 from pathlib import Path
 import re
 import sys
 import unicodedata
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
 EXPECTED_CANVAS: Dict[str, Tuple[int, int]] = {
@@ -78,7 +86,6 @@ def estimate_text_lines(text: str, font_px: float, box_width: float) -> int:
         return 0
     if box_width <= 0:
         return 999
-    # Empirical glyph width model: wide CJK = 1.02 em, space = 0.30 em, narrow punctuation = 0.34 em, average Latin = 0.54 em
     pixel_width = 0.0
     for ch in text.strip():
         if is_cjk_char(ch):
@@ -89,34 +96,78 @@ def estimate_text_lines(text: str, font_px: float, box_width: float) -> int:
             pixel_width += 0.32 * font_px
         else:
             pixel_width += 0.54 * font_px
-    # Add 8% word-wrap slack for non-CJK spaces
     has_spaces = " " in text.strip()
     effective_width = pixel_width * (1.08 if has_spaces else 1.02)
     return max(1, math.ceil(effective_width / box_width))
 
 
 def count_slide_words(text: str) -> int:
-    # Count Latin words + CJK semantic bigrams (2 CJK chars ~= 1 word equivalent)
     cjk_chars = sum(1 for ch in text if is_cjk_char(ch))
     non_cjk = "".join(" " if is_cjk_char(ch) else ch for ch in text)
     latin_words = len([w for w in non_cjk.split() if w.strip()])
     return latin_words + math.ceil(cjk_chars / 2.2)
 
 
-def lint_spec(spec: Dict[str, object], mobile_viewport_px: float = 375.0) -> Dict[str, object]:
-    locales: List[str] = list(spec.get("locales", ["en"]))
-    variants: List[Dict[str, object]] = list(spec.get("variants", []))
+def normalize_for_dup_check(text: str) -> str:
+    return " ".join(text.strip().split()).casefold()
+
+
+def lint_spec(
+    spec: Dict[str, object],
+    mobile_viewport_px: float = 375.0,
+    required_locales: Optional[Sequence[str]] = None,
+) -> Dict[str, object]:
+    global_fails: List[str] = []
+
+    raw_locales = spec.get("locales")
+    locales: List[str] = []
+    if not isinstance(raw_locales, list) or len(raw_locales) == 0:
+        global_fails.append(
+            "INVALID_ROOT_LOCALES: Root JSON must declare a non-empty 'locales' array (e.g. [\"en\", \"de\", \"ja\"])."
+        )
+    else:
+        seen_locales = set()
+        for item in raw_locales:
+            if not isinstance(item, str) or not item.strip():
+                global_fails.append(
+                    f"INVALID_ROOT_LOCALES: Locale entry {item!r} must be a non-empty string."
+                )
+            else:
+                code = item.strip()
+                if code in seen_locales:
+                    global_fails.append(f"INVALID_ROOT_LOCALES: Duplicate locale '{code}' in root 'locales'.")
+                else:
+                    seen_locales.add(code)
+                    locales.append(code)
+
+    if required_locales:
+        for req in required_locales:
+            req_clean = req.strip()
+            if not req_clean:
+                continue
+            if req_clean not in locales:
+                global_fails.append(
+                    f"MISSING_REQUIRED_LOCALE: Required locale '{req_clean}' is missing from root 'locales' ({locales})."
+                )
+                locales.append(req_clean)
+
+    raw_variants = spec.get("variants")
+    if not isinstance(raw_variants, list) or len(raw_variants) == 0:
+        global_fails.append("EMPTY_SPEC_STRUCTURE: Root JSON must contain a non-empty 'variants' array.")
+        variants: List[Dict[str, object]] = []
+    else:
+        variants = list(raw_variants)
 
     slide_reports: List[Dict[str, object]] = []
     counts = {"PASS": 0, "WARN": 0, "FAIL": 0}
 
     for variant in variants:
-        ratio = str(variant["aspect_ratio"])
-        canvas_w = int(variant["canvas_width"])
-        canvas_h = int(variant["canvas_height"])
-        scale = mobile_viewport_px / canvas_w
+        ratio = str(variant.get("aspect_ratio", ""))
+        canvas_w = int(variant.get("canvas_width", 0))
+        canvas_h = int(variant.get("canvas_height", 0))
+        scale = (mobile_viewport_px / canvas_w) if canvas_w > 0 else 0.0
 
-        geom_errors: List[str] = []
+        geom_errors: List[str] = list(global_fails)
         if ratio not in EXPECTED_CANVAS:
             geom_errors.append(f"Unsupported aspect_ratio '{ratio}' (expected 1:1, 4:5, or 9:16).")
         elif (canvas_w, canvas_h) != EXPECTED_CANVAS[ratio]:
@@ -126,8 +177,30 @@ def lint_spec(spec: Dict[str, object], mobile_viewport_px: float = 375.0) -> Dic
             )
 
         safe_top, safe_right, safe_bottom, safe_left = SAFE_ZONES.get(ratio, (80, 64, 110, 64))
+        slides = variant.get("slides")
+        if not isinstance(slides, list) or len(slides) == 0:
+            counts["FAIL"] += 1
+            slide_reports.append(
+                {
+                    "aspect_ratio": ratio or "UNKNOWN",
+                    "canvas": f"{canvas_w}x{canvas_h}",
+                    "slide_index": 0,
+                    "slide_title": "EMPTY_VARIANT",
+                    "status": "FAIL",
+                    "min_contrast_ratio": 0.0,
+                    "wcag_tier": "LOW",
+                    "rendered_375_px": "NA",
+                    "visual_deltas": 0,
+                    "focal_elements": 0,
+                    "max_words": "0 (NA)",
+                    "max_line_utilization_pct": 0.0,
+                    "fails": geom_errors + [f"EMPTY_SPEC_STRUCTURE: Variant '{ratio}' contains 0 slides."],
+                    "warns": [],
+                }
+            )
+            continue
 
-        for slide in variant.get("slides", []):
+        for slide in slides:
             slide_num = int(slide["slide_index"])
             slide_bg = str(slide["background_hex"])
             visual_deltas = int(slide.get("visual_deltas", 1))
@@ -136,21 +209,26 @@ def lint_spec(spec: Dict[str, object], mobile_viewport_px: float = 375.0) -> Dic
             fails: List[str] = list(geom_errors)
             warns: List[str] = []
 
-            if visual_deltas > 1:
+            if visual_deltas < 0 or visual_deltas > 1:
                 fails.append(
-                    f"COGNITIVE_LOAD: visual_deltas={visual_deltas} exceeds single-delta-per-slide rule (<= 1)."
+                    f"COGNITIVE_LOAD: visual_deltas={visual_deltas} violates single-delta-per-slide rule (0 <= visual_deltas <= 1)."
                 )
-            if focal_elements > 3:
+            if focal_elements < 1 or focal_elements > 3:
                 fails.append(
-                    f"COGNITIVE_LOAD: focal_elements={focal_elements} exceeds max 3 focal anchors."
+                    f"COGNITIVE_LOAD: focal_elements={focal_elements} violates focal anchor bounds (1 <= focal_elements <= 3)."
                 )
+
+            elements = slide.get("elements")
+            if not isinstance(elements, list) or len(elements) == 0:
+                fails.append("EMPTY_SPEC_STRUCTURE: Slide contains 0 text/layout elements.")
+                elements = []
 
             min_contrast = float("inf")
             min_rendered_map: Dict[str, float] = {}
             max_line_util = 0.0
             words_by_locale: Dict[str, int] = {loc: 0 for loc in locales}
 
-            for el in slide.get("elements", []):
+            for el in elements:
                 el_id = str(el["id"])
                 role = str(el["role"]).lower()
                 font_px = float(el["font_px"])
@@ -159,6 +237,7 @@ def lint_spec(spec: Dict[str, object], mobile_viewport_px: float = 375.0) -> Dic
                 max_lines = int(el.get("max_lines", 3))
                 fg_hex = str(el["fg_hex"])
                 bg_hex = str(el.get("bg_hex", slide_bg))
+                allow_identical_i18n = el.get("allow_identical_i18n") is True
                 box = el["box"]
                 bx, by, bw, bh = float(box["x"]), float(box["y"]), float(box["width"]), float(box["height"])
 
@@ -195,10 +274,26 @@ def lint_spec(spec: Dict[str, object], mobile_viewport_px: float = 375.0) -> Dic
                         f"SAFE_ZONE [{el_id}]: bottom edge {by + bh:.0f} exceeds max y {canvas_h - safe_bottom} ({ratio} bottom inset {safe_bottom}px)."
                     )
 
-                # 4. Locale overflow check
-                copy_map: Dict[str, str] = el.get("copy_by_locale", {})
+                # 4. Strict Locale Completeness, Duplicate-Translation Guard & Overflow Check
+                raw_copy_map = el.get("copy_by_locale")
+                if not isinstance(raw_copy_map, dict):
+                    for loc in locales:
+                        fails.append(
+                            f"MISSING_LOCALE_COPY [{el_id} · {loc}]: 'copy_by_locale' object is missing or invalid."
+                        )
+                    continue
+
+                valid_locale_texts: List[Tuple[str, str]] = []
                 for loc in locales:
-                    txt = copy_map.get(loc, "")
+                    raw_val = raw_copy_map.get(loc)
+                    if not isinstance(raw_val, str) or not raw_val.strip():
+                        fails.append(
+                            f"MISSING_LOCALE_COPY [{el_id} · {loc}]: missing, null, or whitespace-only copy for declared locale '{loc}'."
+                        )
+                        continue
+
+                    txt = raw_val.strip()
+                    valid_locale_texts.append((loc, txt))
                     words_by_locale[loc] += count_slide_words(txt)
                     est_lines = estimate_text_lines(txt, font_px, bw)
                     req_height = est_lines * font_px * line_height
@@ -212,7 +307,23 @@ def lint_spec(spec: Dict[str, object], mobile_viewport_px: float = 375.0) -> Dic
                             f"LOCALE_OVERFLOW [{el_id} · {loc}]: {est_lines} lines need {req_height:.0f}px height > box.height={bh:.0f}px."
                         )
 
-            max_locale, max_words = max(words_by_locale.items(), key=lambda kv: kv[1])
+                if not allow_identical_i18n and len(valid_locale_texts) > 1:
+                    seen_norm: Dict[str, str] = {}
+                    for loc, txt in valid_locale_texts:
+                        norm = normalize_for_dup_check(txt)
+                        if norm in seen_norm:
+                            prev_loc = seen_norm[norm]
+                            fails.append(
+                                f"UNTRANSLATED_DUPLICATE_COPY [{el_id} · {prev_loc}=={loc}]: identical copy \"{txt}\" across locales without allow_identical_i18n=true."
+                            )
+                        else:
+                            seen_norm[norm] = loc
+
+            if words_by_locale:
+                max_locale, max_words = max(words_by_locale.items(), key=lambda kv: kv[1])
+            else:
+                max_locale, max_words = ("NA", 0)
+
             if max_words > 28:
                 fails.append(
                     f"COGNITIVE_LOAD: Slide word count in '{max_locale}' is {max_words} words (> 28 max)."
@@ -230,8 +341,10 @@ def lint_spec(spec: Dict[str, object], mobile_viewport_px: float = 375.0) -> Dic
                 status = "PASS"
             counts[status] += 1
 
-            rendered_summary = ", ".join(
-                f"{k}:{v:.1f}px" for k, v in sorted(min_rendered_map.items())
+            if min_contrast == float("inf"):
+                min_contrast = 0.0
+            rendered_summary = (
+                ", ".join(f"{k}:{v:.1f}px" for k, v in sorted(min_rendered_map.items())) or "NA"
             )
             wcag_tier = "AAA" if min_contrast >= 7.0 else ("AA" if min_contrast >= 4.5 else "LOW")
 
@@ -254,6 +367,10 @@ def lint_spec(spec: Dict[str, object], mobile_viewport_px: float = 375.0) -> Dic
                 }
             )
 
+    # Ensure global fails still block export even when variants=[] produced 0 slide rows
+    if global_fails and counts["FAIL"] == 0:
+        counts["FAIL"] += len(global_fails)
+
     if counts["FAIL"] > 0:
         verdict = "BLOCKED"
     elif counts["WARN"] > 0:
@@ -265,6 +382,7 @@ def lint_spec(spec: Dict[str, object], mobile_viewport_px: float = 375.0) -> Dic
         "product": spec.get("product", "Unnamed Product"),
         "campaign": spec.get("campaign", ""),
         "locales": locales,
+        "global_fails": global_fails,
         "mobile_viewport_px": mobile_viewport_px,
         "verdict": verdict,
         "counts": counts,
@@ -274,12 +392,14 @@ def lint_spec(spec: Dict[str, object], mobile_viewport_px: float = 375.0) -> Dic
 
 def format_markdown(spec_path: Path, report: Dict[str, object]) -> str:
     counts = report["counts"]
+    locales_list = report["locales"]
+    locales_label = ", ".join(locales_list) if locales_list else "NONE (INVALID)"
     lines = [
         f"# Social Carousel Layout Lint Report: `{spec_path.name}`",
         "",
         f"- **Product / Campaign**: **{report['product']}** — `{report['campaign']}`",
         f"- **Export Verdict**: `{report['verdict']}` (`{counts['PASS']} PASS` | `{counts['WARN']} WARN` | `{counts['FAIL']} FAIL`)",
-        f"- **Locales Checked**: `{', '.join(report['locales'])}` @ `{report['mobile_viewport_px']:.0f}px` mobile feed width",
+        f"- **Locales Checked**: `{locales_label}` @ `{report['mobile_viewport_px']:.0f}px` mobile feed width",
         "",
         "| Variant | Slide | Status | Min WCAG Contrast | 375px Rendered Sizes | Deltas / Focal | Peak Words | Line Fit |",
         "| :---: | :--- | :---: | :---: | :--- | :---: | :---: | :---: |",
@@ -307,8 +427,12 @@ def format_markdown(spec_path: Path, report: Dict[str, object]) -> str:
         for s in report["slides"]
         for msg in (s["fails"] + s["warns"])
     ]
-    if issues:
+    global_only = report.get("global_fails", [])
+    if issues or global_only:
         lines.extend(["", "## Findings & Required Adjustments", ""])
+        if not report["slides"]:
+            for gmsg in global_only:
+                lines.append(f"- **[GLOBAL]** {gmsg}")
         for s, msg in issues:
             lines.append(f"- **[{s['aspect_ratio']} · Slide #{s['slide_index']}]** {msg}")
     else:
@@ -317,20 +441,130 @@ def format_markdown(spec_path: Path, report: Dict[str, object]) -> str:
                 "",
                 "## Findings",
                 "",
-                "- All slides across every aspect ratio and locale satisfy WCAG contrast, 375px mobile font floors, UI overlay safe zones, and single-delta cognitive budgets.",
+                "- All slides across every aspect ratio and 100% of declared locales satisfy non-empty localized copy, WCAG contrast, 375px mobile font floors, UI overlay safe zones, and single-delta cognitive budgets.",
             ]
         )
     return "\n".join(lines)
 
 
+def run_self_tests() -> int:
+    """Adversarial & boundary regression tests for locale stripping, duplicate i18n, and geometry."""
+    base_spec = {
+        "product": "Notes Demo",
+        "campaign": "self_test",
+        "locales": ["en", "de", "ja"],
+        "variants": [
+            {
+                "aspect_ratio": "4:5",
+                "canvas_width": 1080,
+                "canvas_height": 1350,
+                "slides": [
+                    {
+                        "slide_index": 1,
+                        "title": "Cover",
+                        "background_hex": "#0F172A",
+                        "visual_deltas": 1,
+                        "focal_elements": 2,
+                        "elements": [
+                            {
+                                "id": "hero_headline",
+                                "role": "headline",
+                                "font_px": 64,
+                                "font_weight": 800,
+                                "line_height": 1.2,
+                                "max_lines": 3,
+                                "fg_hex": "#F8FAFC",
+                                "bg_hex": "#0F172A",
+                                "box": {"x": 84, "y": 200, "width": 912, "height": 260},
+                                "copy_by_locale": {
+                                    "en": "Offline notes merge cleanly.",
+                                    "de": "Offline-Notizen sauber zusammenführen.",
+                                    "ja": "オフライン開発ノートを瞬時に同期",
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+
+    failures: List[str] = []
+
+    # 1. Valid baseline passes
+    r_ok = lint_spec(base_spec, required_locales=["en", "de", "ja"])
+    if r_ok["verdict"] != "EXPORT_READY" or r_ok["counts"]["FAIL"] != 0:
+        failures.append(f"Baseline valid spec failed: {r_ok}")
+
+    # 2. Adversarial bug test: deleting all 'ja' strings MUST fail & block
+    stripped_ja = copy.deepcopy(base_spec)
+    del stripped_ja["variants"][0]["slides"][0]["elements"][0]["copy_by_locale"]["ja"]
+    r_no_ja = lint_spec(stripped_ja)
+    if r_no_ja["verdict"] != "BLOCKED" or r_no_ja["counts"]["FAIL"] == 0:
+        failures.append("Adversarial stripped 'ja' copy falsely passed!")
+    elif not any("MISSING_LOCALE_COPY" in f for f in r_no_ja["slides"][0]["fails"]):
+        failures.append(f"Expected MISSING_LOCALE_COPY on stripped 'ja', got: {r_no_ja['slides'][0]['fails']}")
+
+    # 3. Whitespace-only 'ja' string MUST fail & block
+    blank_ja = copy.deepcopy(base_spec)
+    blank_ja["variants"][0]["slides"][0]["elements"][0]["copy_by_locale"]["ja"] = "   "
+    r_blank_ja = lint_spec(blank_ja)
+    if r_blank_ja["verdict"] != "BLOCKED":
+        failures.append("Whitespace-only 'ja' copy falsely passed!")
+
+    # 4. Empty root "locales": [] MUST fail & block
+    empty_locales = copy.deepcopy(base_spec)
+    empty_locales["locales"] = []
+    r_empty_loc = lint_spec(empty_locales)
+    if r_empty_loc["verdict"] != "BLOCKED":
+        failures.append("Empty root 'locales' array falsely passed!")
+
+    # 5. Tampered root "locales" missing 'ja' caught by --require-locales en,de,ja
+    tampered_root = copy.deepcopy(stripped_ja)
+    tampered_root["locales"] = ["en", "de"]
+    r_req = lint_spec(tampered_root, required_locales=["en", "de", "ja"])
+    if r_req["verdict"] != "BLOCKED":
+        failures.append("--require-locales failed to catch removed 'ja' from root locales!")
+
+    # 6. Copy-pasted English into Japanese without allow_identical_i18n MUST fail
+    dup_i18n = copy.deepcopy(base_spec)
+    dup_i18n["variants"][0]["slides"][0]["elements"][0]["copy_by_locale"]["ja"] = "Offline notes merge cleanly."
+    r_dup = lint_spec(dup_i18n)
+    if r_dup["verdict"] != "BLOCKED" or not any(
+        "UNTRANSLATED_DUPLICATE_COPY" in f for f in r_dup["slides"][0]["fails"]
+    ):
+        failures.append("Copy-pasted untranslated duplicate locale string falsely passed!")
+
+    # 7. Identical brand badge WITH allow_identical_i18n=True is allowed
+    allowed_dup = copy.deepcopy(dup_i18n)
+    allowed_dup["variants"][0]["slides"][0]["elements"][0]["allow_identical_i18n"] = True
+    r_allowed = lint_spec(allowed_dup)
+    if r_allowed["verdict"] != "EXPORT_READY":
+        failures.append(f"allow_identical_i18n=true failed unexpectedly: {r_allowed}")
+
+    if failures:
+        for msg in failures:
+            print(f"FAIL: {msg}", file=sys.stderr)
+        return 1
+
+    print("SELF_TEST_OK: 7/7 multi-locale adversarial & geometry assertions passed.")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Deterministic Social Carousel & Poster JSON Layout Linter.")
-    ap.add_argument("spec_json_path", type=Path, help="Path to carousel layout JSON spec.")
+    ap.add_argument("spec_json_path", nargs="?", type=Path, help="Path to carousel layout JSON spec.")
     ap.add_argument(
         "--mobile-viewport-px",
         type=float,
         default=375.0,
         help="Reference mobile feed viewport width in CSS pixels (default: 375).",
+    )
+    ap.add_argument(
+        "--require-locales",
+        type=str,
+        default="",
+        help="Comma-separated locales required to exist in root 'locales' and on every element (e.g. en,de,ja).",
     )
     ap.add_argument(
         "--format",
@@ -343,21 +577,36 @@ def main() -> int:
         action="store_true",
         help="Exit 0 even if FAIL findings are present.",
     )
+    ap.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in adversarial locale & geometry unit tests and exit.",
+    )
     args = ap.parse_args()
 
+    if args.self_test:
+        return run_self_tests()
+
+    if args.spec_json_path is None:
+        ap.error("spec_json_path is required unless --self-test is specified.")
     if not args.spec_json_path.is_file():
         print(f"Error: Spec JSON file not found: {args.spec_json_path}", file=sys.stderr)
         return 2
 
+    required_locales = [s.strip() for s in args.require_locales.split(",") if s.strip()]
     spec = json.loads(args.spec_json_path.read_text(encoding="utf-8"))
-    report = lint_spec(spec, mobile_viewport_px=args.mobile_viewport_px)
+    report = lint_spec(
+        spec,
+        mobile_viewport_px=args.mobile_viewport_px,
+        required_locales=required_locales or None,
+    )
 
     if args.format == "json":
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         print(format_markdown(args.spec_json_path, report))
 
-    if report["counts"]["FAIL"] > 0 and not args.no_fail_exit:
+    if report["verdict"] == "BLOCKED" and not args.no_fail_exit:
         return 1
     return 0
 
