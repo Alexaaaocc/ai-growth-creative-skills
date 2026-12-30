@@ -1,0 +1,15 @@
+date,channel_type,market,campaign,variant,is_control,spend_usd,impressions,link_clicks,signups
+2026-10-05,paid,US,snaplayer_q4_prospecting,v1_before_after_split,true,840.00,48000,912,42
+2026-10-12,paid,US,snaplayer_q4_prospecting,v1_before_after_split,true,910.00,52000,968,46
+2026-10-05,paid,US,snaplayer_q4_prospecting,v2_abstract_motion_intro,false,820.00,47500,361,17
+2026-10-12,paid,US,snaplayer_q4_prospecting,v2_abstract_motion_intro,false,860.00,50500,394,19
+2026-10-12,paid,US,snaplayer_q4_prospecting,v3_founder_loom_microtest,false,72.00,2600,31,6
+2026-10-05,paid,US,snaplayer_q4_prospecting,v4_instant_svg_paste_hook,false,880.00,49000,1176,68
+2026-10-12,paid,US,snaplayer_q4_prospecting,v4_instant_svg_paste_hook,false,920.00,51000,1224,72
+2026-10-05,paid,JP,snaplayer_q4_jp_launch,jp_v1_en_subtitled_ctrl,true,620.00,41000,574,24
+2026-10-12,paid,JP,snaplayer_q4_jp_launch,jp_v1_en_subtitled_ctrl,true,640.00,43000,602,25
+2026-10-05,paid,JP,snaplayer_q4_jp_launch,jp_v2_native_ui_copy,false,610.00,40000,568,26
+2026-10-12,paid,JP,snaplayer_q4_jp_launch,jp_v2_native_ui_copy,false,630.00,42000,588,28
+2026-10-12,paid,DE,snaplayer_q4_de_smoke,de_v1_broken_utm_feed,true,45.00,3100,0,0
+2026-10-05,organic,US,snaplayer_release_threads,org_product_demo_thread,true,0.00,64000,2430,310
+2026-10-12,organic,JP,snaplayer_community_share,org_jp_design_note,true,0.00,19500,640,74
